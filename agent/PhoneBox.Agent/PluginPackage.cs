@@ -182,6 +182,9 @@ public static partial class PluginPackage
         var slash = list[0].IndexOf('/');
         if (slash <= 0) return "";
         var top = list[0][..(slash + 1)];
+        // only a real folder name: "../" or "./" is never stripped, so such a name is refused as it is
+        var folder = top[..^1];
+        if (!SegmentRegex().IsMatch(folder) || folder.EndsWith('.')) return "";
         return list.All(n => n.StartsWith(top, StringComparison.Ordinal) && n.Length > top.Length) ? top : "";
     }
 

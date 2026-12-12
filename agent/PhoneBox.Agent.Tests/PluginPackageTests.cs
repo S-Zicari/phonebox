@@ -44,6 +44,16 @@ public class PluginPackageTests
         Assert.Equal("package.badName", ZipRefused(Zip(entries)));
     }
 
+    [Theory]
+    [InlineData("../x.js")] [InlineData("./x.js")] [InlineData("a./x.js")]
+    public void NeverStripsATopFolderThatIsNotAName(string name)
+    {
+        // a single entry would otherwise lose its "../" as the common top folder
+        Assert.Equal("package.badName", ZipRefused(Zip([(name, Bytes("x"))])));
+        Assert.Equal("package.badName", Assert.Throws<PluginException>(() =>
+            PluginPackage.FromUploads([(name, new MemoryStream(Bytes("x")))])).Problem.Code);
+    }
+
     [Fact]
     public void RefusesSymlinkEntries()
     {

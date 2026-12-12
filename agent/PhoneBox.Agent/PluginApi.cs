@@ -12,6 +12,28 @@ namespace PhoneBox.Agent;
 /// </summary>
 public static class PluginApi
 {
+    /// <summary>Maps the plugin routes. They answer only on <paramref name="localPort"/> (the settings page's port): any
+    /// other port gets a 404, on top of RequestGate keeping them off the phone's ports.</summary>
+    public static void Map(IEndpointRouteBuilder app, int localPort)
+    {
+        var routes = app.MapGroup("/api/plugins").AddEndpointFilter(async (c, next) =>
+            c.HttpContext.Connection.LocalPort == localPort ? await next(c) : Results.NotFound());
+        routes.MapGet("", (PluginStore store, ConfigStore config) => List(store, config));
+        routes.MapPost("/install", (HttpRequest req, PluginStore store, CancellationToken ct) => Install(req, store, ct));
+        routes.MapPost("/install/{token}", (string token, string? sha256, PluginStore store) => Confirm(token, sha256, store));
+        routes.MapDelete("/install/{token}", (string token, PluginStore store) => Discard(token, store));
+        routes.MapPost("/rescan", (PluginStore store, ConfigStore config) => Rescan(store, config));
+        routes.MapPost("/{id}/approve", (string id, string? sha256, PluginStore store) => Approve(id, sha256, store));
+        routes.MapPost("/{id}/enable", (string id, string? sha256, PluginStore store) => Enable(id, sha256, store));
+        routes.MapPost("/{id}/disable", (string id, PluginStore store) => Disable(id, store));
+        routes.MapDelete("/{id}", (string id, PluginStore store) => Remove(id, store));
+        app.MapGet("/api/plugin", async (HttpContext ctx, PluginStore store, ConfigStore config) =>
+        {
+            if (ctx.Connection.LocalPort == localPort) await WriteBundle(ctx, store, config);
+            else ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+        });
+    }
+
     /// <summary>The settings page's list: each plugin, its status and what it reads.</summary>
     public static IResult List(PluginStore store, ConfigStore config)
     {

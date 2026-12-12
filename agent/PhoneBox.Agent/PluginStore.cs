@@ -47,6 +47,7 @@ public sealed class PluginStore
         try
         {
             if (Directory.Exists(Path.Combine(_dir, StagingFolder))) DeleteTree(Path.Combine(_dir, StagingFolder));
+            RecoverPrevious();
             Rescan();
         }
         catch (Exception ex) { _log.LogError("plugins: could not be read: {Error}", ex.Message); }
@@ -62,6 +63,28 @@ public sealed class PluginStore
         if (!approvals.TryGetValue(e.Id, out var a) || a.Sha256.Length == 0) return PluginStatus.NotApproved;
         if (a.Sha256 != e.Plugin.Hash) return PluginStatus.Changed;
         return a.Enabled ? PluginStatus.On : PluginStatus.Off;
+    }
+
+    /// <summary>An install stopped between its two moves leaves <c>&lt;id&gt;.previous</c>: put it back when the new folder
+    /// is not there, else it is a leftover of a finished swap.</summary>
+    private void RecoverPrevious()
+    {
+        if (!Directory.Exists(_dir)) return;
+        foreach (var previous in new DirectoryInfo(_dir).EnumerateDirectories("*" + PreviousSuffix, new EnumerationOptions { AttributesToSkip = 0 }))
+        {
+            var id = previous.Name[..^PreviousSuffix.Length];
+            try
+            {
+                var target = Path.Combine(_dir, id);
+                if (PluginIds.ValidId(id) && !PluginPackage.IsLink(previous) && !Directory.Exists(target) && !PluginPackage.IsLink(new DirectoryInfo(target)))
+                    Directory.Move(previous.FullName, target);
+                else DeleteTree(previous.FullName);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.LogWarning("plugins: could not tidy {Folder}: {Error}", previous.Name, ex.Message);
+            }
+        }
     }
 
     /// <summary>Reads every plugin folder again and switches off any plugin whose files no longer match its approval.</summary>
@@ -92,8 +115,10 @@ public sealed class PluginStore
                 foreach (var (id, a) in approvals)
                 {
                     if (!a.Enabled) continue;
-                    var e = entries.FirstOrDefault(x => x.Problem is null && x.Plugin is not null && x.Id == id);
-                    if (e is null || e.Plugin!.Hash != a.Sha256)
+                    // only a folder that is gone, or files that read fine and hash to something else, switch it off for
+                    // good; a folder that could not be read this time (a file held open) is simply not served meanwhile
+                    var e = entries.FirstOrDefault(x => x.Id == id);
+                    if (e is null || (e.Plugin is not null && e.Plugin.Hash != a.Sha256))
                     {
                         a.Enabled = false;
                         changed = true;
@@ -301,7 +326,9 @@ public sealed class PluginStore
         var used = config.Widgets(enabledPagesOnly: true).Any(w =>
             PluginIds.TryParseWidgetType(w.Type, out var p, out var wid) && p == id && plugin.Manifest.Widgets.Any(x => x.Id == wid));
         if (!used) return null;
-        return _bundles.GetOrAdd((plugin.Hash, lang ?? "en"), key => PluginBundle.Build(plugin, key.Lang));
+        // keyed by the language the bundle holds, so a plugin with English only is built once however many languages ask
+        var held = lang is not null && plugin.Strings.ContainsKey(lang) ? lang : "en";
+        return _bundles.GetOrAdd((plugin.Hash, held), key => PluginBundle.Build(plugin, key.Lang));
     }
 
     private static void WriteFiles(string root, IReadOnlyDictionary<string, byte[]> files)

@@ -264,6 +264,48 @@ public class PluginStoreTests
         Assert.Equal(["plugin:weather-station:outdoor"], widgets.Select(w => w.Type).ToArray());
     }
 
+    [Fact]
+    public void AnInterruptedSwapIsPutBackAtStart()
+    {
+        using var env = new Env();
+        env.Installed();
+        var dir = Path.Combine(env.PluginsDir, "weather-station");
+        Directory.Move(dir, dir + ".previous"); // stopped between the two moves
+        var store = env.Store();
+        Assert.True(Directory.Exists(dir));
+        Assert.False(Directory.Exists(dir + ".previous"));
+        Assert.Equal(PluginStatus.Off, store.StatusOf(store.Entries[0], env.Config.Get().Plugins));
+        // a leftover next to a folder that is there is removed
+        WriteFolder(dir + ".previous", Files());
+        env.Store();
+        Assert.False(Directory.Exists(dir + ".previous"));
+    }
+
+    [Fact]
+    public void AFolderThatCannotBeReadNowIsNotSwitchedOffForGood()
+    {
+        using var env = new Env();
+        var store = env.Installed(enable: true);
+        var file = Path.Combine(env.PluginsDir, "weather-station", "outdoor.js");
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            store.Rescan();
+            if (store.Entries[0].Problem?.Code != "plugin.unreadable") return; // this system does not enforce the share mode
+            Assert.True(env.Config.Get().Plugins["weather-station"].Enabled);
+        }
+        store.Rescan();
+        Assert.Equal(PluginStatus.On, store.StatusOf(store.Entries[0], env.Config.Get().Plugins));
+    }
+
+    [Fact]
+    public void APluginWidgetSavedWithoutAnIdGetsAUrlSafeOne()
+    {
+        using var env = new Env();
+        env.SetPages("""[{"id":"p","title":"P","widgets":[{"type":"plugin:weather-station:outdoor","x":0,"y":0,"w":3,"h":2}]}]""");
+        var id = env.Config.Get().Pages[0].Widgets![0].Id;
+        Assert.Matches("^[a-z0-9-]+$", id);
+    }
+
     // ------------------------------------------------------------------ the bundle route
 
     private static PluginStore Served(Env env)

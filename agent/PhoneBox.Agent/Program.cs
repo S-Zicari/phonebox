@@ -747,22 +747,7 @@ app.MapPost("/api/phone/open", async (AdbReverse adb) => { await adb.OpenPanelAs
 // Plugins (#40, stage 1; docs/PLUGINS-DESIGN.md): managed from the settings page only. None of these is in
 // Lan.AllowedOverLan or the USB link's list, and the filter answers 404 on any other port as well. The bundle route is
 // local-only too until the panel uses it.
-var pluginRoutes = app.MapGroup("/api/plugins").AddEndpointFilter(async (c, next) =>
-    c.HttpContext.Connection.LocalPort == Port ? await next(c) : Results.NotFound());
-pluginRoutes.MapGet("", PluginApi.List);
-pluginRoutes.MapPost("/install", PluginApi.Install);
-pluginRoutes.MapPost("/install/{token}", (string token, string? sha256, PluginStore store) => PluginApi.Confirm(token, sha256, store));
-pluginRoutes.MapDelete("/install/{token}", PluginApi.Discard);
-pluginRoutes.MapPost("/rescan", PluginApi.Rescan);
-pluginRoutes.MapPost("/{id}/approve", (string id, string? sha256, PluginStore store) => PluginApi.Approve(id, sha256, store));
-pluginRoutes.MapPost("/{id}/enable", (string id, string? sha256, PluginStore store) => PluginApi.Enable(id, sha256, store));
-pluginRoutes.MapPost("/{id}/disable", PluginApi.Disable);
-pluginRoutes.MapDelete("/{id}", PluginApi.Remove);
-app.MapGet("/api/plugin", async (HttpContext ctx, PluginStore store, ConfigStore cfg) =>
-{
-    if (ctx.Connection.LocalPort == Port) await PluginApi.WriteBundle(ctx, store, cfg);
-    else ctx.Response.StatusCode = StatusCodes.Status404NotFound;
-});
+PluginApi.Map(app, Port);
 // read the plugin folders at start, so a plugin changed while the agent was stopped is switched off now
 _ = app.Services.GetRequiredService<PluginStore>();
 
