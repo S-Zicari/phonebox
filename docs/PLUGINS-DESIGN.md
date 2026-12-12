@@ -1,6 +1,6 @@
 # Plugin system, stage 1: design
 
-Status: design for review. Nothing here is built yet. Tracking: [#40](https://github.com/ersinkoc/phonebox/issues/40);
+Status: design accepted with the decisions in section 13. Nothing here is built yet. Tracking: [#40](https://github.com/ersinkoc/phonebox/issues/40);
 reference implementation and review: [#46](https://github.com/ersinkoc/phonebox/pull/46) (closed, credited when this ships).
 
 A plugin is a folder that adds one or more widgets to the catalog. Stage 1 is **declarative**: a plugin brings HTML, CSS,
@@ -18,7 +18,7 @@ Non-goals for stage 1:
 - No `exec`, sidecars or agent-run scripts ([#974](https://github.com/ersinkoc/phonebox/issues/974), judged after stage
   1 ships), no `http`, no bridge, no secrets.
 - No marketplace, index, download or update check. Nothing is fetched from the network.
-- No `phonebox.run()` (Q2), and no `weather`, `work`, `quotas`, other widgets' options or `/api/*`.
+- No `phonebox.run()` and no shortcuts (D2), and no `weather`, `work`, `quotas`, other widgets' options or `/api/*`.
 - No change to the Custom HTML widget, which keeps its broader access because the user writes it.
 
 ## 2. The folder and the manifest
@@ -65,17 +65,17 @@ Each widget:
 and `multi` (`choices`), `color` and `lines`. `section`, `showWhen` and `labelWhen` work as in `widgets.json`. Refused:
 types bound to agent data (`shortcut`, `shortcuts`, `control-target`, `device-list`, `camera`, `ha-items`,
 `ha-dashboard`, `steam-games`, `plex-playlists`, `pages`, `stack-widgets`), and any `secret` or `password` type, since
-nothing in stage 1 could use one safely. One extra flag, `"phoneWritable": true`, is allowed on `bool`, `number`,
-`select` and `text` options (section 5).
+nothing in stage 1 could use one safely. Options are set in Settings only; setting them from the phone is a later
+stage (D3).
 
-**State vocabulary, API 1** (open question Q1):
+**State vocabulary, API 1** (D1):
 
 | Name | What it is | Default |
 |---|---|---|
 | `pc` | CPU, GPU, RAM, disks and network readings (`state.pc`) | allowed |
 | `audio` | master volume and mute (`state.audio`) | allowed |
 | `ping` | the ping widget's latency readings (`state.ping`) | allowed |
-| `media` | the playing app, title, artist and position (`state.media`) | proposed: allowed, marked as personal in the install dialog |
+| `media` | the playing app, title, artist and position (`state.media`) | readable only when listed; the install dialog marks it as personal data |
 
 Never readable: `host`, `events`, `rules`, `rulesPaused`, `privacy`, `update`, `toggles`, `cycles`, `phoneMic`, `obs`,
 the config, other widgets' data. Every widget also gets its own options, the panel language and the panel theme.
@@ -192,7 +192,8 @@ frame a child of a small panel-written wrapper. The wrapper is itself a `srcdoc`
 frame's navigations are checked against its parent's `frame-src`, so a jump to `https://…` is refused before any
 request leaves. The plugin's own `about:srcdoc` document is not affected by that check. The wrapper only passes the
 plugin's `port2` up to the panel. PR 3 must show that a child-initiated navigation is refused on the oldest supported
-Android WebView, current Chrome and WKWebView. An engine that does not enforce it goes to Q4.
+Android WebView, current Chrome and WKWebView. On an engine where it does not hold, plugins are off on that device
+and each plugin widget shows a short reason in its place (D4). The panel decides this with a self-test at start.
 
 **Navigation guard (detection, all engines).** A second `load` or a second `hello` means the plugin document was
 replaced. The panel then removes the frame, shows "This plugin tried to leave its sandbox", and suspends the plugin on
@@ -212,24 +213,18 @@ Messages from the **panel to the frame**, over the port:
 | `theme`, `lang` | on change | |
 
 What a **plugin can call** (`window.phonebox`): `on(kind, fn)`, `data`, `options`, `strings`, `t(key)`, `api`,
-`has(name)`, `goto(page)`, `attention(on)` and `setOption(key, value)`. Nothing else.
+`has(name)`, `goto(page)` and `attention(on)`. Nothing else.
 
 | Message to the panel | Rules |
 |---|---|
 | `goto { page }` | Only while the widget's page is on screen. At most one every 3 seconds. Only an existing page id or number. |
 | `attention { on }` | As in Custom HTML: in a Smart Stack it shows this card while asked, and elsewhere it does nothing. |
-| `setOption { key, value }` | Only options with `phoneWritable`. Value at most 1 KB, validated against the option's schema. An unchanged value is not sent. |
 | `touch`, `swipe` | Sent by the prelude, not by plugin code, as in Custom HTML: the idle return, and the page swipe when the widget's swipe option is on. |
 
 A message over 4 KB is ignored. A frame that sends more than 20 messages a second is not listened to for 5 seconds.
 
-**`setOption` from the phone** follows the Checklist edit: `POST /api/widget/{page}/{widget}/plugin-option?key=&value=&version=`,
-which is already covered by the `/api/widget` LAN prefix. The agent checks that the widget is on an enabled page, that
-its type is a `plugin:` type of an enabled plugin, that the option is declared `phoneWritable`, and that the value fits
-the schema. It changes only that option and bumps the settings version, like `ChecklistEdit`. Each write also rewrites
-`config.json.bak` and makes every phone reload its settings. So an unchanged value is not written, a widget gets at
-most one write every 5 seconds, and the panel hands the new value to the running frame as an `options` message instead
-of rebuilding it. It is the fourth of the five PRs in section 11, so the owner can defer it (Q3).
+Setting a plugin's own options from the phone (`setOption`) is deferred to a later stage (D3). In stage 1 options
+are changed in Settings only.
 
 ## 6. Validation and failure modes
 
@@ -255,27 +250,27 @@ change. Navigation and hangs suspend the plugin on that phone only (sections 5 a
 ## 7. Security review
 
 **A malicious plugin can** draw anything in its own rectangle, read the keys and fields it declared, turn the page
-while on screen (rate-limited), change its own `phoneWritable` options, and use the phone's CPU and memory. **It
+while on screen (rate-limited), and use the phone's CPU and memory. **It
 cannot** run anything on the computer, reach the agent's API (no `api()`, no key, and `/agent/` refuses it), read
 tokens, settings, shortcuts or other widgets' data, keep data between loads, open popups, or navigate the panel.
 
 **Exfiltration, stated honestly.** The CSP stops `fetch`, XHR, WebSocket, images, fonts, CSS imports, form posts and
 nested frames. That leaves three channels:
 
-- **Self-navigation**, which the wrapper frame (section 5) is meant to block. Until PR 3 has shown that on an engine,
-  assume a plugin there can send its declared values in a URL, repeatedly, unseen when the target answers `204`. This
-  affects the Android app, the desktop preview and the kiosk browser alike.
+- **Self-navigation**, which the wrapper frame (section 5) blocks. Without it a plugin could send its declared values
+  in a URL, repeatedly, unseen when the target answers `204`. So on an engine where the wrapper does not hold, plugins
+  are off (D4): on the Android app, the desktop preview and the kiosk browser alike.
 - **WebRTC**, where removing it in the prelude can be got around.
 - **DNS prefetch hints.** The lint and the CSP make these harder; they do not make them impossible.
 
-The worst case, then, is that **a plugin can send the values it declared off the device, and nothing else**. That is
+The residual worst case (WebRTC or DNS hints) is that **a plugin can send the values it declared off the device, and
+nothing else**. That is
 still narrower than any Custom HTML widget today, which gets all of `state`, `push`, `weather`, `work` and `quotas`
 with no CSP. It is why reads are declared, shown in words before the plugin is switched on, and limited to a small
-vocabulary. Q4 asks what to do on an engine where the wrapper fails.
+vocabulary, with `media` marked as personal (D1).
 
 **Phishing inside the frame.** A plugin can draw a fake "Enter your Wi-Fi key" form. Typed text cannot leave by the
-network or storage. It can only go into the plugin's own `phoneWritable` options, which stay in `config.json` and are
-shown in Settings. Proposed mitigation: plugin cards get a small corner mark in the layout editor, not on the panel (Q5).
+network, storage or the agent. Plugin cards get a small plugin mark in the layout editor, not on the panel (D5).
 
 **Resource exhaustion.** On Android a sandboxed frame shares the panel's renderer and main thread, so a busy loop
 freezes the panel and a memory bomb kills the renderer. The renderer case is already recovered by
@@ -310,7 +305,7 @@ only `id`, `v` and `lang`, looked up in memory, with no file path from the reque
 ## 9. Versioning and compatibility
 
 - `api` covers the manifest schema, the state vocabulary and the message protocol. Within API 1 changes are only
-  additions; plugins use `phonebox.has('setOption')` rather than version checks, and older panels ignore unknown
+  additions; plugins use `phonebox.has(name)` rather than version checks, and older panels ignore unknown
   messages.
 - A breaking change becomes API 2. API 1 plugins keep loading for at least two minor releases after it, and the
   changelog says when support ends.
@@ -330,34 +325,34 @@ only `id`, `v` and `lang`, looked up in memory, with no file path from the reque
 
 ## 11. PR slicing and test plans
 
-1. **Agent: manifest, store and local API.** `PluginManifest` and its validator; `PluginStore` (scan, hash, approval in
-   `config.json`, staging, install, update, remove and rescan under one lock); the local-only `/api/plugins/*` routes;
-   `Catalog.IsWidget` accepting `plugin:*:*`. No UI and no phone change.
+1. **Agent: manifest, store, local API and the bundle route.** `PluginManifest` and its validator; `PluginStore` (scan,
+   hash, approval in `config.json`, staging, install, update, remove and rescan under one lock); the local-only
+   `/api/plugins/*` routes; the bundle builder and `GET /api/plugin` with one uniform 404 (local port only until PR 3
+   adds it to the LAN list); `Catalog.IsWidget` accepting `plugin:*:*`. No UI and no phone change.
    Tests (`dotnet test`): zip with `..`, an absolute path, a symlink, two 5 MB entries over the running total, and
-   reserved or case-colliding names; refused manifest fields (`exec`, `http`, `secret`, disallowed option types); a
-   folder name that differs from the id; null or corrupt `plugins` entries that must not stop startup; an enabled entry
-   with no hash, and files edited before a rescan, both coming up off; the hash taken over the bytes read; a plugin
-   type that survives normalization after its plugin is removed; `PUT /api/settings` unable to change `plugins`; no
-   `/api/plugins` route on the LAN port.
-2. **Settings › Plugins and the catalog.** Install from a zip or a folder; the review dialog with reads in words; the
-   enable switch; the update diff; remove; the Plugins category in the widget catalog with the existing option editor;
-   placeholders. Strings in 25 languages.
+   reserved or case-colliding names; every refused manifest field and option type; a folder name that differs from the
+   id; null or corrupt `plugins` entries that must not stop startup; an enabled entry with no hash, and files edited
+   before a rescan, both coming up off; the hash taken over the bytes read; a plugin type that survives normalization
+   after its plugin is removed; `PUT /api/settings` unable to change `plugins`; identical 404s from `/api/plugin`.
+2. **Settings › Plugins and the catalog.** Install from a zip or a folder; the review dialog with reads in words and
+   `media` marked personal; the enable switch; the update diff; remove; the Plugins category in the widget catalog with
+   the existing option editor and the plugin mark; placeholders. Strings in 25 languages.
    Tests (Playwright): install, review, enable, place, update with changed `reads` (asks again) and remove;
    `i18n.spec.js` for the new keys; a plugin name containing `<img onerror>` renders as text.
-3. **Delivery and the panel widget.** The bundle builder; `plugins` in `ToPublic`; `/api/plugin` on the LAN;
-   `widgets/plugin.js` with the wrapper frame, the plugin prelude (CSP, port handshake, data filter, rate limits) and
-   the guard; the iOS navigation delegate; the start marker and the hang reload; PRIVACY.md.
+3. **Delivery and the panel widget.** `plugins` in `ToPublic`; `/api/plugin` on the LAN; `widgets/plugin.js` with the
+   wrapper frame and its start-up self-test (plugins off with a reason where it fails), the plugin prelude (CSP, port
+   handshake, data filter, rate limits) and the guard; the iOS navigation delegate; the start marker and the hang
+   reload; PRIVACY.md.
    Tests:
    - Browser tests: `location.href` to a URL answering `200`, and to one answering `204`, sends no request with the
-     wrapper; `fetch` and `new Image().src` are blocked; only declared keys and fields arrive; the built document
-     parses with the CSP before any plugin byte; `goto` from a page that is not on screen is ignored.
-   - Agent tests: one identical 404 for an unknown id, a disabled plugin and an unused plugin.
+     wrapper; a failing self-test turns plugins off with the reason shown; `fetch` and `new Image().src` are blocked;
+     only declared keys and fields arrive; the built document parses with the CSP before any plugin byte; `goto` from a
+     page that is not on screen is ignored.
    - Manual runs: an Android phone, an Android 5/6 WebView, an iPhone and the desktop preview.
-4. **Phone-written options.** `phoneWritable`, `setOption`, `POST /api/widget/{page}/{widget}/plugin-option`.
-   Tests: refusals for an undeclared option, a wrong type, a disabled plugin and a disabled page; the one-per-5-seconds
-   cap and the unchanged-value no-op; a change reaching a second phone.
-5. **Author docs and an example.** `docs/PLUGINS.md`, the ADDONS.md section, and an example under `extras/plugins/`.
+4. **Author docs and an example.** `docs/PLUGINS.md`, the ADDONS.md section, and an example under `extras/plugins/`.
    Tests: a CI job that zips the example and runs the validator on it; the docs link check.
+
+Options set from the phone (`setOption`, `phoneWritable`) are a later stage (D3).
 
 PR 46's author (blx10) is credited in the changelog of the release that ships PR 3.
 
@@ -368,8 +363,9 @@ Draft PRIVACY.md entry (under *What stays on your devices*):
 >   nothing about plugins anywhere. An enabled plugin's files are sent only to your own phone over USB or the paired
 >   Wi-Fi link, when a page uses one of its widgets. On the phone a plugin gets only the pushed values and readings it
 >   lists, shown to you before you switch it on, plus its own widget options. It cannot reach the computer, other
->   widgets or the network. [Final wording after PR 3's engine tests: on an engine where a plugin's frame can still
->   navigate itself, a malicious plugin could send the values it lists to a server of its choosing.]
+>   widgets or the network. A plugin that lists the playing media (app, title and artist) is marked as reading personal
+>   data when you install it. On a device where PhoneBox cannot keep a plugin's frame from navigating away, plugins are
+>   off and their widgets say so.
 
 ## 12. Example manifest
 
@@ -399,7 +395,7 @@ Draft PRIVACY.md entry (under *What stays on your devices*):
       "options": [
         { "key": "station", "label": "Station key (POST /api/push/weather-station.<name>)", "type": "text", "default": "weather-station.garden" },
         { "key": "units", "label": "Units", "type": "select", "default": "metric", "choices": [["metric", "°C, km/h"], ["imperial", "°F, mph"]] },
-        { "key": "showWind", "label": "Show wind", "type": "bool", "default": true, "phoneWritable": true },
+        { "key": "showWind", "label": "Show wind", "type": "bool", "default": true },
         { "key": "accent", "label": "Accent colour", "type": "color", "default": "#2dd4bf", "section": "Look" }
       ]
     }
@@ -415,17 +411,14 @@ phonebox.on('push', (items) => {
   temp.textContent = r ? Math.round(r.data.temp) + '°' : '–';
   wind.hidden = !phonebox.options.showWind;
 });
-wind.onclick = () => phonebox.setOption('showWind', false);
 ```
 
-## 13. Open questions for the owner
+## 13. Decisions
 
-- **Q1** Which state fields API 1 offers. The proposal is `pc`, `audio` and `ping`, with `media` allowed but marked
-  personal. The alternative is to leave `media` out.
-- **Q2** `phonebox.run()` for a shortcut the user binds through a `shortcut` option. Proposed: not in stage 1.
-- **Q3** Phone-written options (PR 4) in stage 1, or deferred.
-- **Q4** On an engine where the wrapper frame does not block self-navigation (section 5), which of these applies:
-  - plugins stay off on that engine;
-  - they ship there with the disclosure in the install dialog and PRIVACY.md;
-  - PR 3 waits for a native block.
-- **Q5** A plugin mark in the layout editor only, or also on the panel.
+- **D1** API 1's state vocabulary is `pc`, `audio`, `ping` and `media`. `media` (app, title, artist) is readable only
+  when the manifest lists it, and the install dialog and PRIVACY.md mark it as personal data.
+- **D2** No shortcuts in stage 1: no `phonebox.run()`, and no `shortcut` or `shortcuts` option types.
+- **D3** Options set from the phone are deferred to a later stage; the PR plan has four PRs.
+- **D4** Where the navigation-blocking wrapper does not hold on a WebView, plugins are off on that device, with a short
+  reason shown in place of each plugin widget.
+- **D5** The plugin mark appears in the layout editor only, not on the panel.
