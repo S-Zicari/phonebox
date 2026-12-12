@@ -108,7 +108,24 @@ public static partial class PluginIds
         }
         if (pa is null) return pb is null ? 0 : 1;
         if (pb is null) return -1;
-        return string.CompareOrdinal(pa, pb);
+        // SemVer precedence: dot-separated identifiers, numbers numerically and below text, a shorter list first
+        var xa = pa.Split('.');
+        var xb = pb.Split('.');
+        for (var i = 0; i < Math.Min(xa.Length, xb.Length); i++)
+        {
+            var na = xa[i].Length > 0 && xa[i].All(char.IsAsciiDigit);
+            var nb = xb[i].Length > 0 && xb[i].All(char.IsAsciiDigit);
+            int c;
+            if (na && nb)
+            {
+                var ta = xa[i].TrimStart('0');
+                var tb = xb[i].TrimStart('0');
+                c = ta.Length != tb.Length ? ta.Length.CompareTo(tb.Length) : string.CompareOrdinal(ta, tb);
+            }
+            else c = na ? -1 : nb ? 1 : string.CompareOrdinal(xa[i], xb[i]);
+            if (c != 0) return c;
+        }
+        return xa.Length.CompareTo(xb.Length);
     }
 
     [GeneratedRegex(@"^[a-z0-9][a-z0-9-]{1,39}\z")] private static partial Regex PluginIdRegex();
@@ -171,6 +188,12 @@ public static partial class PluginManifestParser
         }
         catch (JsonException) { throw new PluginException("json.invalid", what); }
         try { RefuseDuplicates(doc.RootElement, what); }
+        catch (InvalidOperationException)
+        {
+            // a name or string with an escaped lone surrogate ("\uD800") parses but cannot be decoded
+            doc.Dispose();
+            throw new PluginException("json.invalid", what);
+        }
         catch { doc.Dispose(); throw; }
         return doc;
     }
@@ -188,6 +211,8 @@ public static partial class PluginManifestParser
         }
         else if (e.ValueKind == JsonValueKind.Array)
             foreach (var x in e.EnumerateArray()) RefuseDuplicates(x, what);
+        else if (e.ValueKind == JsonValueKind.String)
+            _ = e.GetString(); // decodes it now, so a bad escape is refused here rather than later
     }
 
     /// <summary>Parses and checks plugin.json. File references are checked against the package by <see cref="PluginPackage"/>.</summary>

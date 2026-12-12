@@ -1618,9 +1618,6 @@ public sealed partial class ConfigStore(string path)
     /// </summary>
     public string? Save(string json, long? expectedVersion = null) => Save(json, expectedVersion, out _);
 
-    /// <summary>Same as <see cref="Save(string, long?)"/>, and reports the version it wrote while it still holds the lock.</summary>
-    public string? Save(string json, long? expectedVersion, out long savedVersion) => Save(json, expectedVersion, out savedVersion, plugins: null);
-
     /// <summary>
     /// Changes the plugin approvals (and nothing else) under the settings lock: <paramref name="change"/> gets a copy of
     /// the current ones and returns the new ones, or null to write nothing. Returns an error message or null.
@@ -1630,14 +1627,23 @@ public sealed partial class ConfigStore(string path)
         lock (_lock)
         {
             RefreshLocked();
+            // a newer file that could not be read is never overwritten with the settings read before it: the user's
+            // hand edit would be lost (a missing file has nothing to lose)
+            if (_stamp != _seen && File.Exists(path)) return "The settings file could not be read; the plugin change was not saved.";
             var copy = _config.Plugins.ToDictionary(x => x.Key, x => x.Value.Clone(), StringComparer.Ordinal);
             if (change(copy) is not { } next) return null;
-            var json = JsonSerializer.Serialize(_config, WriteOpts);
-            return Save(json, File.GetLastWriteTimeUtc(path).Ticks, out _, next);
+            // only the approvals change: the rest is written back as it was read, without the settings page's checks,
+            // so a setting those checks would refuse (a hand-edited shortcut) cannot block switching a plugin off
+            var cfg = JsonSerializer.Deserialize<AgentConfig>(JsonSerializer.Serialize(_config, WriteOpts), ReadOpts)!;
+            cfg.Plugins = next;
+            try { WriteLocked(cfg); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "The settings could not be written: " + ex.Message; }
+            return null;
         }
     }
 
-    private string? Save(string json, long? expectedVersion, out long savedVersion, Dictionary<string, PluginApproval>? plugins)
+    /// <summary>Same as <see cref="Save(string, long?)"/>, and reports the version it wrote while it still holds the lock.</summary>
+    public string? Save(string json, long? expectedVersion, out long savedVersion)
     {
         savedVersion = 0;
         AgentConfig cfg;
@@ -1674,22 +1680,29 @@ public sealed partial class ConfigStore(string path)
             if (expectedVersion is { } expected && before.Ticks != expected) return Conflict;
             // the plugin approvals come only from UpdatePlugins: any other save (the settings page, a script's PUT, a
             // phone-side edit) keeps the stored ones, whatever its body says
-            if (plugins is null) RefreshLocked();
-            cfg.Plugins = plugins ?? _config.Plugins;
-            var directory = System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            var tmp = path + ".tmp";
-            // owner-only on macOS/Linux: the file holds the Wi-Fi, webhook and Home Assistant keys
-            AppPaths.WriteAllTextPrivate(tmp, JsonSerializer.Serialize(cfg, WriteOpts));
-            if (File.Exists(path)) AppPaths.CopyPrivate(path, path + ".bak");
-            File.Move(tmp, path, overwrite: true);
-            Advance(before);
-            _config = cfg;
-            _stamp = _seen = File.GetLastWriteTimeUtc(path);
-            PublishSnapshotLocked();
-            savedVersion = _seen.Ticks;
+            RefreshLocked();
+            cfg.Plugins = _config.Plugins;
+            savedVersion = WriteLocked(cfg);
         }
         return null;
+    }
+
+    /// <summary>Writes <paramref name="cfg"/> as the settings file (under the lock) and returns its version.</summary>
+    private long WriteLocked(AgentConfig cfg)
+    {
+        var before = File.GetLastWriteTimeUtc(path);
+        var directory = System.IO.Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        var tmp = path + ".tmp";
+        // owner-only on macOS/Linux: the file holds the Wi-Fi, webhook and Home Assistant keys
+        AppPaths.WriteAllTextPrivate(tmp, JsonSerializer.Serialize(cfg, WriteOpts));
+        if (File.Exists(path)) AppPaths.CopyPrivate(path, path + ".bak");
+        File.Move(tmp, path, overwrite: true);
+        Advance(before);
+        _config = cfg;
+        _stamp = _seen = File.GetLastWriteTimeUtc(path);
+        PublishSnapshotLocked();
+        return _seen.Ticks;
     }
 
     /// <summary>Fills in defaults: builds pages from templates, migrates old pages, generates unique ids.</summary>

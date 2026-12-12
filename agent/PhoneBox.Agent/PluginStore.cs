@@ -6,7 +6,9 @@ namespace PhoneBox.Agent;
 public enum PluginStatus { Invalid, NotApproved, Changed, Off, On }
 
 /// <summary>One folder under <c>&lt;config dir&gt;/plugins</c>: the plugin it holds, or why it was refused.</summary>
-public sealed record PluginEntry(string Folder, LoadedPlugin? Plugin, PluginProblem? Problem)
+/// <param name="FilesHash">The hash of the files read, also when they then failed a check; null when they could not be
+/// read at all (a file held open), which is not a change.</param>
+public sealed record PluginEntry(string Folder, LoadedPlugin? Plugin, PluginProblem? Problem, string? FilesHash = null)
 {
     public string Id => Plugin?.Manifest.Id ?? Folder;
 }
@@ -118,7 +120,7 @@ public sealed class PluginStore
                     // only a folder that is gone, or files that read fine and hash to something else, switch it off for
                     // good; a folder that could not be read this time (a file held open) is simply not served meanwhile
                     var e = entries.FirstOrDefault(x => x.Id == id);
-                    if (e is null || (e.Plugin is not null && e.Plugin.Hash != a.Sha256))
+                    if (e is null || (e.FilesHash is not null && e.FilesHash != a.Sha256))
                     {
                         a.Enabled = false;
                         changed = true;
@@ -134,21 +136,34 @@ public sealed class PluginStore
     private PluginEntry Read(DirectoryInfo folder)
     {
         if (!PluginIds.ValidId(folder.Name)) return new PluginEntry(folder.Name, null, new PluginProblem("plugin.badFolderName"));
-        if (PluginPackage.IsLink(folder)) return new PluginEntry(folder.Name, null, new PluginProblem("package.link", folder.Name));
+        if (PluginPackage.IsLink(folder)) return new PluginEntry(folder.Name, null, new PluginProblem("package.link", folder.Name), Changed);
+        SortedDictionary<string, byte[]> files;
+        try { files = PluginPackage.FromDirectory(folder.FullName); }
+        // what is on disk breaks a rule (a link, a name, a size) that the approved files kept: that is a change
+        catch (PluginException ex) { return new PluginEntry(folder.Name, null, ex.Problem, Changed); }
+        catch (Exception ex)
+        {
+            _log.LogWarning("plugins: {Folder} could not be read: {Error}", folder.Name, ex.Message);
+            return new PluginEntry(folder.Name, null, new PluginProblem("plugin.unreadable"));
+        }
+        var hash = PluginPackage.Hash(files);
         try
         {
-            var plugin = PluginPackage.Load(PluginPackage.FromDirectory(folder.FullName));
-            if (plugin.Manifest.Id != folder.Name) return new PluginEntry(folder.Name, null, new PluginProblem("plugin.folderMismatch", plugin.Manifest.Id));
-            if (TooNew(plugin.Manifest) is { } problem) return new PluginEntry(folder.Name, plugin, problem);
-            return new PluginEntry(folder.Name, plugin, null);
+            var plugin = PluginPackage.Load(files);
+            if (plugin.Manifest.Id != folder.Name) return new PluginEntry(folder.Name, null, new PluginProblem("plugin.folderMismatch", plugin.Manifest.Id), hash);
+            if (TooNew(plugin.Manifest) is { } problem) return new PluginEntry(folder.Name, plugin, problem, hash);
+            return new PluginEntry(folder.Name, plugin, null, hash);
         }
-        catch (PluginException ex) { return new PluginEntry(folder.Name, null, ex.Problem); }
+        catch (PluginException ex) { return new PluginEntry(folder.Name, null, ex.Problem, hash); }
         catch (Exception ex)
         {
             _log.LogWarning("plugins: {Folder} could not be read: {Error}", folder.Name, ex.Message);
             return new PluginEntry(folder.Name, null, new PluginProblem("plugin.unreadable"));
         }
     }
+
+    /// <summary>A files hash that matches no approval: files that could be listed but not collected.</summary>
+    private const string Changed = "changed";
 
     private PluginProblem? TooNew(PluginManifest m) =>
         m.MinPhoneBox is { } min && PluginIds.ValidSemVer(_agentVersion) && PluginIds.CompareSemVer(min, _agentVersion) > 0
@@ -208,15 +223,25 @@ public sealed class PluginStore
             var plugin = staged.Plugin;
             if (sha256 != plugin.Hash) throw new PluginException("install.hashMismatch");
             var id = plugin.Manifest.Id;
-            CreatePrivateDirectory(_dir);
-            var staging = Path.Combine(_dir, StagingFolder, token);
             var target = Path.Combine(_dir, id);
             var previous = target + PreviousSuffix;
+            // checked again here: two uploads staged side by side must not both take the last free place
+            var replaces = Directory.Exists(target) || Directory.Exists(previous) || _entries.Any(e => e.Id == id);
+            if (!replaces && _entries.Count(e => e.Problem is null) >= MaxPlugins) throw new PluginException("plugin.tooMany");
+            CreatePrivateDirectory(_dir);
+            var staging = Path.Combine(_dir, StagingFolder, token);
             try
             {
+                // a failed earlier attempt may have left the installed version in <id>.previous: put it back first, and
+                // never delete it before a new version is in place
+                if (Directory.Exists(previous) && !PluginPackage.IsLink(new DirectoryInfo(previous)))
+                {
+                    if (Directory.Exists(target) || File.Exists(target)) throw new IOException("both the plugin and its previous version are there");
+                    Directory.Move(previous, target);
+                }
+                else if (PluginPackage.IsLink(new DirectoryInfo(previous))) DeleteTree(previous);
                 CreatePrivateDirectory(Path.Combine(_dir, StagingFolder));
                 WriteFiles(staging, plugin.Files);
-                if (Directory.Exists(previous) || PluginPackage.IsLink(new DirectoryInfo(previous))) DeleteTree(previous);
                 var hadOld = false;
                 if (PluginPackage.IsLink(new DirectoryInfo(target))) DeleteTree(target);
                 else if (Directory.Exists(target)) { Directory.Move(target, previous); hadOld = true; }
@@ -228,15 +253,20 @@ public sealed class PluginStore
             {
                 _log.LogError("plugins: installing {Id} failed: {Error}", id, ex.Message);
                 try { if (Directory.Exists(staging)) DeleteTree(staging); } catch (Exception) { }
+                Rescan(); // what is on disk now, whatever the failure left
                 throw new PluginException("install.writeFailed");
             }
             _staged.Remove(token);
-            var error = _config.UpdatePlugins(approvals =>
+            string? error;
+            try
             {
-                approvals[id] = Approval(plugin, enabled: false);
-                return approvals;
-            });
-            Rescan();
+                error = _config.UpdatePlugins(approvals =>
+                {
+                    approvals[id] = Approval(plugin, enabled: false);
+                    return approvals;
+                });
+            }
+            finally { Rescan(); }
             if (error is not null) throw new PluginException("plugin.saveFailed");
         }
     }
@@ -295,8 +325,9 @@ public sealed class PluginStore
                 throw new PluginException("plugin.removeFailed");
             }
             foreach (var t in _staged.Where(s => s.Value.Plugin.Manifest.Id == id).Select(s => s.Key).ToList()) _staged.Remove(t);
-            Save(a => a.Remove(id) ? a : null);
-            Rescan();
+            // the folder is gone: the snapshot follows it even when the approval cannot be saved
+            try { Save(a => a.Remove(id) ? a : null); }
+            finally { Rescan(); }
         }
     }
 
@@ -371,7 +402,8 @@ public sealed class PluginStore
             if (item is DirectoryInfo sub) DeleteTree(sub.FullName);
             else
             {
-                if (item.Attributes.HasFlag(FileAttributes.ReadOnly)) item.Attributes &= ~FileAttributes.ReadOnly;
+                // never through a file link: changing its attributes would change its target's
+                if (!PluginPackage.IsLink(item) && item.Attributes.HasFlag(FileAttributes.ReadOnly)) item.Attributes &= ~FileAttributes.ReadOnly;
                 item.Delete();
             }
         }

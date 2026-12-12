@@ -306,6 +306,111 @@ public class PluginStoreTests
         Assert.Matches("^[a-z0-9-]+$", id);
     }
 
+    [Fact]
+    public void FilesMadeInvalidOnDiskSwitchThePluginOffToo()
+    {
+        using var env = new Env();
+        var store = env.Installed(enable: true);
+        var file = Path.Combine(env.PluginsDir, "weather-station", "outdoor.js");
+        var original = File.ReadAllBytes(file);
+        File.WriteAllBytes(file, [0x61, 0xC3, 0x28]);
+        store.Rescan();
+        Assert.False(env.Config.Get().Plugins["weather-station"].Enabled);
+        File.WriteAllBytes(file, original);
+        store.Rescan();
+        Assert.Equal(PluginStatus.Off, store.StatusOf(store.Entries[0], env.Config.Get().Plugins)); // not back on by itself
+    }
+
+    [Fact]
+    public void SwitchingAPluginOffDoesNotRevalidateOtherSettings()
+    {
+        using var env = new Env();
+        var store = env.Installed(enable: true);
+        // a hand edit the settings page would refuse: a shortcut with no command
+        var node = JsonNode.Parse(File.ReadAllText(env.ConfigPath))!.AsObject();
+        node["shortcuts"] = JsonNode.Parse("""[{"id":"s","label":"S","cmd":""}]""");
+        File.WriteAllText(env.ConfigPath, node.ToJsonString());
+        File.SetLastWriteTimeUtc(env.ConfigPath, DateTime.UtcNow.AddSeconds(5));
+        store.SetEnabled("weather-station", false, null);
+        Assert.False(env.Config.Get().Plugins["weather-station"].Enabled);
+        Assert.Contains("\"label\": \"S\"", File.ReadAllText(env.ConfigPath));
+    }
+
+    [Fact]
+    public void ANewerSettingsFileThatCannotBeReadIsNotOverwritten()
+    {
+        using var env = new Env();
+        var store = env.Installed(enable: true);
+        env.Config.Get();
+        File.WriteAllText(env.ConfigPath, "{ broken");
+        File.SetLastWriteTimeUtc(env.ConfigPath, DateTime.UtcNow.AddSeconds(5));
+        Assert.Equal("plugin.saveFailed", Refused(() => store.SetEnabled("weather-station", false, null)));
+        Assert.Equal("{ broken", File.ReadAllText(env.ConfigPath));
+    }
+
+    [Fact]
+    public void ConfirmChecksTheLimitAgain()
+    {
+        using var env = new Env();
+        for (var i = 0; i < PluginStore.MaxPlugins - 1; i++)
+        {
+            var id = "plugin-" + i;
+            WriteFolder(Path.Combine(env.PluginsDir, id), Files(Manifest(id)));
+        }
+        var store = env.Store();
+        var a = store.Stage(Files(Manifest("extra-a")));
+        var b = store.Stage(Files(Manifest("extra-b")));
+        store.ConfirmInstall(a.Token, a.Plugin.Hash);
+        Assert.Equal("plugin.tooMany", Refused(() => store.ConfirmInstall(b.Token, b.Plugin.Hash)));
+        Assert.False(Directory.Exists(Path.Combine(env.PluginsDir, "extra-b")));
+        // a replacement takes no new place
+        var again = store.Stage(Files(Manifest("extra-a")));
+        store.ConfirmInstall(again.Token, again.Plugin.Hash);
+    }
+
+    [Fact]
+    public void ARetryNeverDeletesTheVersionLeftInPrevious()
+    {
+        using var env = new Env();
+        var store = env.Installed();
+        var target = Path.Combine(env.PluginsDir, "weather-station");
+        Directory.Move(target, target + ".previous"); // an earlier attempt failed after its first move
+        File.WriteAllText(target, "in the way");    // and something now sits where the plugin goes
+        var m = Manifest(); m["version"] = "2.0.0";
+        var review = store.Stage(Files(m));
+        Assert.Equal("install.writeFailed", Refused(() => store.ConfirmInstall(review.Token, review.Plugin.Hash)));
+        Assert.True(File.Exists(Path.Combine(target + ".previous", "plugin.json")));
+        File.Delete(target);
+        review = store.Stage(Files(m));
+        store.ConfirmInstall(review.Token, review.Plugin.Hash); // puts it back, then replaces it
+        Assert.False(Directory.Exists(target + ".previous"));
+        Assert.Equal("2.0.0", store.Entries[0].Plugin!.Manifest.Version);
+    }
+
+    [Fact]
+    public void RemovingAFolderNeverChangesAFileLinksTarget()
+    {
+        using var env = new Env();
+        var outside = Path.Combine(Path.GetTempPath(), "phonebox-ro-" + Guid.NewGuid().ToString("N") + ".js");
+        File.WriteAllText(outside, "x");
+        File.SetAttributes(outside, FileAttributes.ReadOnly);
+        try
+        {
+            var dir = Path.Combine(env.PluginsDir, "weather-station");
+            WriteFolder(dir, Files());
+            try { File.CreateSymbolicLink(Path.Combine(dir, "link.js"), outside); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; } // no file links here
+            env.Store().Remove("weather-station");
+            Assert.True(File.Exists(outside));
+            Assert.True(File.GetAttributes(outside).HasFlag(FileAttributes.ReadOnly));
+        }
+        finally
+        {
+            File.SetAttributes(outside, FileAttributes.Normal);
+            File.Delete(outside);
+        }
+    }
+
     // ------------------------------------------------------------------ the bundle route
 
     private static PluginStore Served(Env env)

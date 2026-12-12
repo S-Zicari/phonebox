@@ -202,7 +202,11 @@ public class PluginPackageTests
     public void TheHashCoversEveryFileAndNothingElse()
     {
         var a = PluginPackage.Hash(Files());
-        Assert.Equal(a, PluginPackage.Hash(new SortedDictionary<string, byte[]>(Files().Reverse().ToDictionary(), StringComparer.Ordinal)));
+        // the same files enumerated in the opposite order
+        var reversed = new SortedDictionary<string, byte[]>(Comparer<string>.Create((x, y) => string.CompareOrdinal(y, x)));
+        foreach (var (k, v) in Files()) reversed[k] = v;
+        Assert.NotEqual(Files().Keys.First(), reversed.Keys.First());
+        Assert.Equal(a, PluginPackage.Hash(reversed));
         Assert.NotEqual(a, PluginPackage.Hash(Files(edit: f => f["outdoor.js"] = Bytes("phonebox.on('push', () => 2);"))));
         Assert.NotEqual(a, PluginPackage.Hash(Files(edit: f => f["README.md"] = Bytes("hello"))));
         Assert.NotEqual(a, PluginPackage.Hash(Files(edit: f => { f["outdoor2.js"] = f["outdoor.js"]; f.Remove("outdoor.js"); })));
@@ -259,7 +263,40 @@ public class PluginPackageTests
     [Fact]
     public void LicenseAndReadmeAreKeptButNeverInlined()
     {
-        var p = PluginPackage.Load(Files(edit: f => f["README.md"] = Bytes("<link>")));
-        Assert.DoesNotContain("<link>", Encoding.UTF8.GetString(PluginBundle.Build(p, "en")));
+        var p = PluginPackage.Load(Files(edit: f => { f["README.md"] = Bytes("readme-marker-7f3"); f["LICENSE"] = Bytes("license-marker-9c1"); }));
+        Assert.Contains("README.md", p.Files.Keys);
+        Assert.Contains("LICENSE", p.Files.Keys);
+        using var doc = JsonDocument.Parse(PluginBundle.Build(p, "en"));
+        foreach (var w in doc.RootElement.GetProperty("widgets").EnumerateObject())
+        {
+            var html = w.Value.GetProperty("doc").GetString()!;
+            Assert.DoesNotContain("readme-marker-7f3", html);
+            Assert.DoesNotContain("license-marker-9c1", html);
+        }
+        Assert.DoesNotContain("marker", Encoding.UTF8.GetString(PluginBundle.Build(p, "en")));
+    }
+
+    [Fact]
+    public void FoldersMustBeSpelledOneWay()
+    {
+        Assert.Equal("package.duplicateName", ZipRefused(Zip([("plugin.json", Bytes("{}")), ("Img/a.png", Bytes("x")), ("img/b.png", Bytes("y"))])));
+        // a file and a folder of the same name
+        Assert.Equal("package.duplicateName", ZipRefused(Zip([("plugin.json", Bytes("{}")), ("README", Bytes("x")), ("readme/a.md", Bytes("z"))])));
+    }
+
+    [Theory]
+    [InlineData("docs/../")] [InlineData("../")] [InlineData("con/")] [InlineData("a./")]
+    public void ZipFolderEntriesFollowTheNameRules(string folder) =>
+        Assert.Equal("package.badName", ZipRefused(Zip([("plugin.json", Bytes("{}")), (folder, Array.Empty<byte>())])));
+
+    [Fact]
+    public void OnlyTheExactLocalePathsAreAllowed() =>
+        Assert.Equal("package.unlistedLocale", LoadRefused(Files(edit: f => f["locales/sub/en.json"] = Bytes("{}"))));
+
+    [Fact]
+    public void AnAssetUsedManyTimesIsRefusedBeforeItIsExpanded()
+    {
+        var html = string.Join("", Enumerable.Repeat("<img src=\"pbasset:big.png\">", 2));
+        Assert.Equal("bundle.documentTooLarge", LoadRefused(Files(edit: f => { f["big.png"] = new byte[256 * 1024]; f["outdoor.html"] = Bytes(html); })));
     }
 }

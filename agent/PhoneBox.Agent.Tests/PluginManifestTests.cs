@@ -300,6 +300,33 @@ public class PluginManifestTests
     }
 
     [Fact]
+    public void AnEmptyOrMissingReadsListGrantsNothing()
+    {
+        var m = Manifest(); m.Remove("reads");
+        var parsed = PluginManifestParser.Parse(Bytes(m.ToJsonString()));
+        Assert.Empty(parsed.ReadsState);
+        Assert.Empty(parsed.ReadsPush);
+        m = Manifest(); m["reads"] = new JsonObject { ["state"] = new JsonArray() };
+        Assert.Empty(PluginManifestParser.Parse(Bytes(m.ToJsonString())).ReadsState);
+    }
+
+    [Theory]
+    [InlineData("{\"api\": 1, \"\\uD800\": 1}")]
+    [InlineData("{\"api\": 1, \"id\": \"\\uDC00ab\"}")]
+    public void RefusesLoneSurrogateEscapes(string json) => Assert.Equal("json.invalid", Refused(json));
+
+    [Fact]
+    public void ComparesPrereleasesBySemVerPrecedence()
+    {
+        Assert.True(PluginIds.CompareSemVer("1.0.0-beta.2", "1.0.0-beta.10") < 0);
+        Assert.True(PluginIds.CompareSemVer("1.0.0-alpha", "1.0.0-alpha.1") < 0);
+        Assert.True(PluginIds.CompareSemVer("1.0.0-1", "1.0.0-alpha") < 0);
+        Assert.True(PluginIds.CompareSemVer("1.0.0-beta.11", "1.0.0-rc.1") < 0);
+        Assert.True(PluginIds.CompareSemVer("1.0.0-rc.1", "1.0.0") < 0);
+        Assert.Equal(0, PluginIds.CompareSemVer("1.0.0-beta.2", "1.0.0-beta.2"));
+    }
+
+    [Fact]
     public void ComparesVersions()
     {
         Assert.True(PluginIds.CompareSemVer("0.12.0", "0.11.9") > 0);

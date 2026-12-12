@@ -55,6 +55,15 @@ public static partial class PluginPackage
         return ext.Length == 0 ? BareNames.Contains(name) : Types.ContainsKey(ext);
     }
 
+    /// <summary>A folder name inside a plugin: the parts of <see cref="ValidPath"/>, with no extension rule.</summary>
+    public static bool ValidFolderPath(string path)
+    {
+        if (path.Length is 0 or > 200) return false;
+        var parts = path.Split('/');
+        return parts.Length <= MaxDepth && parts.All(part => SegmentRegex().IsMatch(part) && !part.EndsWith('.')
+            && !PluginIds.IsReservedName(part.Split('.')[0]));
+    }
+
     /// <summary>The media type a file is inlined with, or null for one that is never sent.</summary>
     public static string? MediaType(string path) =>
         Types.TryGetValue(Path.GetExtension(path), out var t) && t.Length > 0 ? t : null;
@@ -64,12 +73,23 @@ public static partial class PluginPackage
     {
         public readonly SortedDictionary<string, byte[]> Files = new(StringComparer.Ordinal);
         private readonly HashSet<string> _folded = new(StringComparer.OrdinalIgnoreCase);
+        // one spelling per folder: "Img/a.png" and "img/b.png" would land in one folder on a case-insensitive disk,
+        // and the files written would no longer hash to what was reviewed
+        private readonly Dictionary<string, string> _folders = new(StringComparer.OrdinalIgnoreCase);
         private long _total;
 
         public void Add(string path, Stream content)
         {
             if (!ValidPath(path)) throw new PluginException("package.badName", PluginManifestParser.Clip(path));
             if (!_folded.Add(path)) throw new PluginException("package.duplicateName", path);
+            for (var slash = path.IndexOf('/'); slash > 0; slash = path.IndexOf('/', slash + 1))
+            {
+                var folder = path[..slash];
+                if (_folders.TryGetValue(folder, out var spelled) && spelled != folder) throw new PluginException("package.duplicateName", folder);
+                if (_folded.Contains(folder)) throw new PluginException("package.duplicateName", folder);
+                _folders[folder] = folder;
+            }
+            if (_folders.ContainsKey(path)) throw new PluginException("package.duplicateName", path);
             if (Files.Count >= MaxFiles) throw new PluginException("package.tooManyFiles");
             using var buffer = new MemoryStream();
             var chunk = new byte[16 * 1024];
@@ -107,7 +127,12 @@ public static partial class PluginPackage
                 // the Unix mode in the high 16 bits of the external attributes: a symbolic link is 0xA000
                 var mode = (entry.ExternalAttributes >> 16) & 0xF000;
                 if (mode == 0xA000) throw new PluginException("package.link", PluginManifestParser.Clip(name));
-                if (name.EndsWith('/')) continue; // a folder entry
+                if (name.EndsWith('/'))
+                {
+                    // a folder entry: nothing is extracted from it, but its name is held to the same rules
+                    if (!ValidFolderPath(name.TrimEnd('/'))) throw new PluginException("package.badName", PluginManifestParser.Clip(name));
+                    continue;
+                }
                 named.Add((name, entry));
             }
             var prefix = CommonTopFolder(named.Select(x => x.Name));
@@ -217,7 +242,8 @@ public static partial class PluginPackage
             if (!files.TryGetValue(path, out var bytes)) throw new PluginException("package.missingFile", path);
             strings[code] = ReadLocale(bytes, path);
         }
-        if (files.Keys.FirstOrDefault(k => k.StartsWith("locales/", StringComparison.Ordinal) && !strings.ContainsKey(Path.GetFileNameWithoutExtension(k))) is { } stray)
+        if (files.Keys.FirstOrDefault(k => k.StartsWith("locales/", StringComparison.OrdinalIgnoreCase)
+                && !m.Locales.Any(code => k == "locales/" + code + ".json")) is { } stray)
             throw new PluginException("package.unlistedLocale", stray);
 
         var docs = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -279,31 +305,47 @@ public static partial class PluginBundle
     // the real controls (docs/PLUGINS-DESIGN.md); this only refuses the obvious cases at install.
     private static readonly string[] Refused = ["<base", "<meta http-equiv", "<link", "<iframe", "<object", "<embed", "<form", "@import"];
 
+    /// <summary>The bytes a document may still take: checked before each piece is added, so an asset referenced many
+    /// times is refused before its data: URIs are built.</summary>
+    private sealed class Budget(string widget)
+    {
+        private long _left = MaxDocumentBytes;
+        public void Take(long bytes)
+        {
+            _left -= bytes;
+            if (_left < 0) throw new PluginException("bundle.documentTooLarge", widget);
+        }
+        public void Take(string text) => Take(Encoding.UTF8.GetByteCount(text));
+    }
+
     public static string BuildDocument(IReadOnlyDictionary<string, byte[]> files, PluginWidget w)
     {
+        var budget = new Budget(w.Id);
         var sb = new StringBuilder();
         if (w.Css.Count > 0)
         {
+            budget.Take(20);
             sb.Append("<style>\n");
             foreach (var css in w.Css)
             {
                 var text = Text(files, css);
                 Lint(text, css);
                 if (text.Contains("</style", StringComparison.OrdinalIgnoreCase)) throw new PluginException("lint.refused", css + ": </style");
-                sb.Append(Assets(files, text, css)).Append('\n');
+                sb.Append(Assets(files, text, css, budget)).Append('\n');
             }
             sb.Append("</style>\n");
         }
         var html = Text(files, w.Html);
         Lint(html, w.Html);
-        sb.Append(Assets(files, html, w.Html)).Append('\n');
+        sb.Append(Assets(files, html, w.Html, budget)).Append('\n');
         foreach (var js in w.Js)
         {
             var text = Text(files, js);
             // an inlined script ends at the first </script, whatever the JavaScript meant by it
             if (text.Contains("</script", StringComparison.OrdinalIgnoreCase) || text.Contains("<!--", StringComparison.Ordinal))
                 throw new PluginException("lint.refused", js + ": </script");
-            sb.Append("<script>\n").Append(Assets(files, text, js)).Append("\n</script>\n");
+            budget.Take(20);
+            sb.Append("<script>\n").Append(Assets(files, text, js, budget)).Append("\n</script>\n");
         }
         var doc = sb.ToString();
         if (Encoding.UTF8.GetByteCount(doc) > MaxDocumentBytes) throw new PluginException("bundle.documentTooLarge", w.Id);
@@ -322,15 +364,19 @@ public static partial class PluginBundle
             if (text.Contains(r, StringComparison.OrdinalIgnoreCase)) throw new PluginException("lint.refused", path + ": " + r);
     }
 
-    private static string Assets(IReadOnlyDictionary<string, byte[]> files, string text, string from) =>
-        AssetRegex().Replace(text, m =>
+    private static string Assets(IReadOnlyDictionary<string, byte[]> files, string text, string from, Budget budget)
+    {
+        budget.Take(text + "\n");
+        return AssetRegex().Replace(text, m =>
         {
             var path = m.Groups[1].Value;
             var type = PluginPackage.MediaType(path);
             if (!files.TryGetValue(path, out var bytes) || type is null || !(type.StartsWith("image/", StringComparison.Ordinal) || type == "font/woff2"))
                 throw new PluginException("bundle.missingAsset", from + ": " + PluginManifestParser.Clip(path));
+            budget.Take("data:".Length + type.Length + ";base64,".Length + 4L * ((bytes.Length + 2) / 3) - m.Length);
             return "data:" + type + ";base64," + Convert.ToBase64String(bytes);
         });
+    }
 
     /// <summary>The icon as a data: URI.</summary>
     public static string IconUri(LoadedPlugin p) =>
