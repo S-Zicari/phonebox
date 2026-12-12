@@ -212,7 +212,7 @@ Messages from the **panel to the frame**, over the port:
 | Message | When | Limits |
 |---|---|---|
 | `init { api, lang, dir, theme, options, strings, assets }` | once, in reply to `hello` | |
-| `data { kind: 'push', value: { <key>: { data, at } } }` | right after `init`, the current snapshot of the matching keys (values pushed before the widget opened included); then on each change to a matching key | declared keys only; at most one per second (the newest); at most 256 KB, larger items are dropped with `truncated: true` |
+| `data { kind: 'push', value: { <key>: { data, at } } }` | right after `init`, the current snapshot of the matching keys (values pushed before the widget opened included), split over as many messages of at most 256 KB as it needs, so no value is left out for size alone; then on each change to a matching key | declared keys only; changes at most one per second (the newest); each message at most 256 KB, and only a single value over 256 KB (which a 64 KB push cannot be today) is replaced by `truncated: true` |
 | `data { kind: 'state', … }` first | right after `init`, the current declared fields | as below |
 | `data { kind: 'state', value: { pc?, audio?, ping?, media? } }` | each state frame | declared fields only; at most one per second |
 | `options { … }` | the widget's options changed | |
@@ -269,10 +269,11 @@ nested frames. That leaves three channels:
 - **WebRTC**, where removing it in the prelude can be got around.
 - **DNS prefetch hints.** The lint and the CSP make these harder; they do not make them impossible.
 
-The residual worst case (WebRTC or DNS hints) is that **a plugin can send off the device the values it declared, and
-anything typed into its own frame**, nothing else. This is an accepted, documented risk of stage 1, not one PhoneBox
-closes: the install dialog says so in words ("A plugin you don't trust could send what it shows, and what you type into
-it, to someone else. Install plugins only from people you trust."), and PRIVACY.md says the same. That is
+The residual worst case (WebRTC or DNS hints) is that **a plugin can send off the device the values it declared, its
+own widget options (for example a location typed into a text option in Settings, shown or not), and anything typed
+into its own frame**, nothing else. This is an accepted, documented risk of stage 1, not one PhoneBox
+closes: the install dialog says so in words ("A plugin you don't trust could send what it reads, its settings, and what
+you type into it, to someone else. Install plugins only from people you trust."), and PRIVACY.md says the same. That is
 still narrower than any Custom HTML widget today, which gets all of `state`, `push`, `weather`, `work` and `quotas`
 with no CSP. It is why reads are declared, shown in words before the plugin is switched on, and limited to a small
 vocabulary, with `media` marked as personal (D1).
@@ -384,8 +385,8 @@ Draft PRIVACY.md entry (under *What stays on your devices*):
 >   nothing about plugins anywhere. An enabled plugin's files are sent only to your own phone over USB or the paired
 >   Wi-Fi link, when a page uses one of its widgets. On the phone a plugin gets only the pushed values and readings it
 >   lists, shown to you before you switch it on, plus its own widget options. It cannot reach the computer or other
->   widgets, and it has no ordinary network access. A plugin you don't trust could still send what it lists, and what
->   you type into it, off your phone through side channels browsers leave open; install plugins only from people you
+>   widgets, and it has no ordinary network access. A plugin you don't trust could still send what it lists, its own
+>   widget settings, and what you type into it, off your phone through side channels browsers leave open; install plugins only from people you
 >   trust. A plugin that lists the playing media (app, title and artist) is marked as reading personal
 >   data when you install it. On a device where PhoneBox cannot keep a plugin's frame from navigating away, plugins are
 >   off and their widgets say so.
