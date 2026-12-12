@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Plugins, groundwork (#40)**: the agent can read, check and keep plugins (a folder with `plugin.json`, HTML, CSS,
+  JavaScript, an icon and translations) under `plugins/` next to `config.json`, with the user's approval of each
+  plugin's exact files recorded in `config.json` and nothing switched on by itself. There is no Settings screen and no
+  phone side yet, so nothing changes for you in this release; the design is in #1651.
+
 ## 0.11.1 — 2026-12-12
 
 **New widget:** Phone queue, in the Control Deck category: the play queue of the music app on the panel phone

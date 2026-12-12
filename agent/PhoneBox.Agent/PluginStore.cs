@@ -1,0 +1,353 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+
+namespace PhoneBox.Agent;
+
+public enum PluginStatus { Invalid, NotApproved, Changed, Off, On }
+
+/// <summary>One folder under <c>&lt;config dir&gt;/plugins</c>: the plugin it holds, or why it was refused.</summary>
+public sealed record PluginEntry(string Folder, LoadedPlugin? Plugin, PluginProblem? Problem)
+{
+    public string Id => Plugin?.Manifest.Id ?? Folder;
+}
+
+/// <summary>
+/// The installed plugins (#40, stage 1; docs/PLUGINS-DESIGN.md): folders under <c>&lt;config dir&gt;/plugins/&lt;id&gt;</c>,
+/// read into memory with every check applied, and the user's approval of each in config.json. A plugin is installed
+/// switched off; it is served to the phone only while it is on and its files still hash to what the user approved.
+/// Install, approve, switch, remove and rescan run one at a time; the bundle is served from the in-memory snapshot,
+/// never from the disk.
+/// </summary>
+public sealed class PluginStore
+{
+    public const int MaxPlugins = 30;
+    public const int MaxStaged = 5;
+    public static readonly TimeSpan StagedFor = TimeSpan.FromHours(1);
+    public const string StagingFolder = ".staging";
+    private const string PreviousSuffix = ".previous";
+
+    private readonly string _dir;
+    private readonly ConfigStore _config;
+    private readonly ILogger _log;
+    private readonly string _agentVersion;
+    private readonly TimeProvider _time;
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, (LoadedPlugin Plugin, DateTimeOffset At)> _staged = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string Rev, string Lang), byte[]> _bundles = new();
+    private volatile IReadOnlyList<PluginEntry> _entries = [];
+
+    public PluginStore(string configDir, ConfigStore config, ILogger<PluginStore> log, string? agentVersion = null, TimeProvider? time = null)
+    {
+        _dir = Path.Combine(configDir, "plugins");
+        _config = config;
+        _log = log;
+        _agentVersion = agentVersion ?? AppPaths.Version;
+        _time = time ?? TimeProvider.System;
+        // a plugin folder that cannot be read, or a damaged approval, must never stop the agent
+        try
+        {
+            if (Directory.Exists(Path.Combine(_dir, StagingFolder))) DeleteTree(Path.Combine(_dir, StagingFolder));
+            Rescan();
+        }
+        catch (Exception ex) { _log.LogError("plugins: could not be read: {Error}", ex.Message); }
+    }
+
+    public IReadOnlyList<PluginEntry> Entries => _entries;
+
+    public PluginEntry? Find(string id) => _entries.FirstOrDefault(e => e.Plugin is not null && e.Problem is null && e.Id == id);
+
+    public PluginStatus StatusOf(PluginEntry e, IReadOnlyDictionary<string, PluginApproval> approvals)
+    {
+        if (e.Problem is not null || e.Plugin is null) return PluginStatus.Invalid;
+        if (!approvals.TryGetValue(e.Id, out var a) || a.Sha256.Length == 0) return PluginStatus.NotApproved;
+        if (a.Sha256 != e.Plugin.Hash) return PluginStatus.Changed;
+        return a.Enabled ? PluginStatus.On : PluginStatus.Off;
+    }
+
+    /// <summary>Reads every plugin folder again and switches off any plugin whose files no longer match its approval.</summary>
+    public void Rescan()
+    {
+        lock (_gate)
+        {
+            var entries = new List<PluginEntry>();
+            if (Directory.Exists(_dir))
+            {
+                var folders = new DirectoryInfo(_dir).EnumerateDirectories("*", new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = true })
+                    .Where(d => d.Name != StagingFolder && !d.Name.EndsWith(PreviousSuffix, StringComparison.Ordinal))
+                    .OrderBy(d => d.Name, StringComparer.Ordinal);
+                foreach (var folder in folders)
+                {
+                    var entry = Read(folder);
+                    if (entry.Problem is null && entries.Count(x => x.Problem is null) >= MaxPlugins)
+                        entry = entry with { Plugin = null, Problem = new PluginProblem("plugin.tooMany") };
+                    if (entry.Problem is { } problem) _log.LogWarning("plugins: {Folder} not loaded: {Problem}", PluginManifestParser.Clip(folder.Name), problem);
+                    entries.Add(entry);
+                }
+            }
+            _entries = entries;
+            _bundles.Clear();
+            var error = _config.UpdatePlugins(approvals =>
+            {
+                var changed = false;
+                foreach (var (id, a) in approvals)
+                {
+                    if (!a.Enabled) continue;
+                    var e = entries.FirstOrDefault(x => x.Problem is null && x.Plugin is not null && x.Id == id);
+                    if (e is null || e.Plugin!.Hash != a.Sha256)
+                    {
+                        a.Enabled = false;
+                        changed = true;
+                        _log.LogWarning("plugins: {Id} switched off: its files are missing or changed since they were approved", id);
+                    }
+                }
+                return changed ? approvals : null;
+            });
+            if (error is not null) _log.LogError("plugins: could not save: {Error}", error);
+        }
+    }
+
+    private PluginEntry Read(DirectoryInfo folder)
+    {
+        if (!PluginIds.ValidId(folder.Name)) return new PluginEntry(folder.Name, null, new PluginProblem("plugin.badFolderName"));
+        if (PluginPackage.IsLink(folder)) return new PluginEntry(folder.Name, null, new PluginProblem("package.link", folder.Name));
+        try
+        {
+            var plugin = PluginPackage.Load(PluginPackage.FromDirectory(folder.FullName));
+            if (plugin.Manifest.Id != folder.Name) return new PluginEntry(folder.Name, null, new PluginProblem("plugin.folderMismatch", plugin.Manifest.Id));
+            if (TooNew(plugin.Manifest) is { } problem) return new PluginEntry(folder.Name, plugin, problem);
+            return new PluginEntry(folder.Name, plugin, null);
+        }
+        catch (PluginException ex) { return new PluginEntry(folder.Name, null, ex.Problem); }
+        catch (Exception ex)
+        {
+            _log.LogWarning("plugins: {Folder} could not be read: {Error}", folder.Name, ex.Message);
+            return new PluginEntry(folder.Name, null, new PluginProblem("plugin.unreadable"));
+        }
+    }
+
+    private PluginProblem? TooNew(PluginManifest m) =>
+        m.MinPhoneBox is { } min && PluginIds.ValidSemVer(_agentVersion) && PluginIds.CompareSemVer(min, _agentVersion) > 0
+            ? new PluginProblem("plugin.needsNewer", min) : null;
+
+    /// <summary>What the review dialog shows before an install or update.</summary>
+    public sealed record Review(string Token, LoadedPlugin Plugin, PluginEntry? Existing, PluginApproval? Approval,
+        int FilesAdded, int FilesChanged, int FilesRemoved);
+
+    /// <summary>Checks an uploaded plugin completely and keeps it in memory for the user to review. Nothing is written to
+    /// the plugins folder until <see cref="ConfirmInstall"/>.</summary>
+    public Review Stage(SortedDictionary<string, byte[]> files)
+    {
+        var plugin = PluginPackage.Load(files);
+        if (TooNew(plugin.Manifest) is { } problem) throw new PluginException(problem);
+        lock (_gate)
+        {
+            var existing = _entries.FirstOrDefault(e => e.Id == plugin.Manifest.Id);
+            if (existing is null && _entries.Count(e => e.Problem is null) >= MaxPlugins) throw new PluginException("plugin.tooMany");
+            var now = _time.GetUtcNow();
+            foreach (var old in _staged.Where(s => now - s.Value.At > StagedFor).Select(s => s.Key).ToList()) _staged.Remove(old);
+            while (_staged.Count >= MaxStaged) _staged.Remove(_staged.MinBy(s => s.Value.At).Key);
+            var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+            _staged[token] = (plugin, now);
+            var before = existing?.Plugin?.Files ?? new Dictionary<string, byte[]>();
+            var added = plugin.Files.Keys.Count(k => !before.ContainsKey(k));
+            var changed = plugin.Files.Count(f => before.TryGetValue(f.Key, out var b) && !b.AsSpan().SequenceEqual(f.Value));
+            var removed = before.Keys.Count(k => !plugin.Files.ContainsKey(k));
+            _config.Get().Plugins.TryGetValue(plugin.Manifest.Id, out var approval);
+            return new Review(token, plugin, existing, approval?.Clone(), added, changed, removed);
+        }
+    }
+
+    /// <summary>A staged plugin, if the token is still valid.</summary>
+    public LoadedPlugin? Staged(string token)
+    {
+        lock (_gate)
+            return _staged.TryGetValue(token, out var s) && _time.GetUtcNow() - s.At <= StagedFor ? s.Plugin : null;
+    }
+
+    public bool Discard(string token)
+    {
+        lock (_gate) return _staged.Remove(token);
+    }
+
+    /// <summary>
+    /// Installs a staged plugin that the user reviewed: <paramref name="sha256"/> must be the hash the review showed. The
+    /// folder replaces any older one atomically (the old one kept as <c>&lt;id&gt;.previous</c> until the swap succeeds),
+    /// and the plugin is recorded as approved and switched off.
+    /// </summary>
+    public void ConfirmInstall(string token, string? sha256)
+    {
+        lock (_gate)
+        {
+            if (!_staged.TryGetValue(token, out var staged) || _time.GetUtcNow() - staged.At > StagedFor)
+                throw new PluginException("install.expired");
+            var plugin = staged.Plugin;
+            if (sha256 != plugin.Hash) throw new PluginException("install.hashMismatch");
+            var id = plugin.Manifest.Id;
+            CreatePrivateDirectory(_dir);
+            var staging = Path.Combine(_dir, StagingFolder, token);
+            var target = Path.Combine(_dir, id);
+            var previous = target + PreviousSuffix;
+            try
+            {
+                CreatePrivateDirectory(Path.Combine(_dir, StagingFolder));
+                WriteFiles(staging, plugin.Files);
+                if (Directory.Exists(previous) || PluginPackage.IsLink(new DirectoryInfo(previous))) DeleteTree(previous);
+                var hadOld = false;
+                if (PluginPackage.IsLink(new DirectoryInfo(target))) DeleteTree(target);
+                else if (Directory.Exists(target)) { Directory.Move(target, previous); hadOld = true; }
+                try { Directory.Move(staging, target); }
+                catch when (hadOld) { Directory.Move(previous, target); throw; }
+                if (hadOld) DeleteTree(previous);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.LogError("plugins: installing {Id} failed: {Error}", id, ex.Message);
+                try { if (Directory.Exists(staging)) DeleteTree(staging); } catch (Exception) { }
+                throw new PluginException("install.writeFailed");
+            }
+            _staged.Remove(token);
+            var error = _config.UpdatePlugins(approvals =>
+            {
+                approvals[id] = Approval(plugin, enabled: false);
+                return approvals;
+            });
+            Rescan();
+            if (error is not null) throw new PluginException("plugin.saveFailed");
+        }
+    }
+
+    /// <summary>Records the user's approval of a plugin as it is on disk now (one copied in by hand, or changed since):
+    /// <paramref name="sha256"/> must be the hash they reviewed. It stays off until switched on.</summary>
+    public void Approve(string id, string? sha256)
+    {
+        lock (_gate)
+        {
+            var e = Find(id) ?? throw new PluginException("plugin.notFound");
+            if (sha256 != e.Plugin!.Hash) throw new PluginException("install.hashMismatch");
+            Save(approvals => { approvals[id] = Approval(e.Plugin, enabled: false); return approvals; });
+        }
+    }
+
+    /// <summary>Switches a plugin on or off. On needs the approval to match the files, and <paramref name="sha256"/> (what
+    /// the page showed) to match both.</summary>
+    public void SetEnabled(string id, bool on, string? sha256)
+    {
+        lock (_gate)
+        {
+            if (!PluginIds.ValidId(id)) throw new PluginException("plugin.notFound");
+            var approvals = _config.Get().Plugins;
+            if (!on)
+            {
+                if (!approvals.ContainsKey(id)) throw new PluginException("plugin.notFound");
+                Save(a => { if (!a[id].Enabled) return null; a[id].Enabled = false; return a; });
+                return;
+            }
+            var e = _entries.FirstOrDefault(x => x.Id == id) ?? throw new PluginException("plugin.notFound");
+            switch (StatusOf(e, approvals))
+            {
+                case PluginStatus.Invalid: throw new PluginException(e.Problem ?? new PluginProblem("plugin.invalid"));
+                case PluginStatus.NotApproved: throw new PluginException("plugin.notApproved");
+                case PluginStatus.Changed: throw new PluginException("plugin.changed");
+            }
+            if (sha256 != e.Plugin!.Hash) throw new PluginException("install.hashMismatch");
+            Save(a => { if (a[id].Enabled) return null; a[id].Enabled = true; return a; });
+        }
+    }
+
+    /// <summary>Deletes a plugin's folder (a link is removed, never what it points to) and its approval.</summary>
+    public void Remove(string id)
+    {
+        lock (_gate)
+        {
+            if (!PluginIds.ValidId(id)) throw new PluginException("plugin.notFound");
+            var path = Path.Combine(_dir, id);
+            var exists = Directory.Exists(path) || PluginPackage.IsLink(new DirectoryInfo(path));
+            if (!exists && !_config.Get().Plugins.ContainsKey(id)) throw new PluginException("plugin.notFound");
+            try { if (exists) DeleteTree(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _log.LogError("plugins: removing {Id} failed: {Error}", id, ex.Message);
+                throw new PluginException("plugin.removeFailed");
+            }
+            foreach (var t in _staged.Where(s => s.Value.Plugin.Manifest.Id == id).Select(s => s.Key).ToList()) _staged.Remove(t);
+            Save(a => a.Remove(id) ? a : null);
+            Rescan();
+        }
+    }
+
+    private void Save(Func<Dictionary<string, PluginApproval>, Dictionary<string, PluginApproval>?> change)
+    {
+        if (_config.UpdatePlugins(change) is not null) throw new PluginException("plugin.saveFailed");
+    }
+
+    private static PluginApproval Approval(LoadedPlugin p, bool enabled) => new()
+    {
+        Enabled = enabled, Version = p.Manifest.Version, Sha256 = p.Hash,
+        Reads = new PluginReads { Push = [.. p.Manifest.ReadsPush], State = [.. p.Manifest.ReadsState] },
+    };
+
+    /// <summary>
+    /// The bundle the phone gets for <paramref name="id"/>, or null in every other case alike: a malformed or unknown id,
+    /// a plugin that is off, changed or not approved, another revision, a language PhoneBox does not have, or no widget of
+    /// it on an enabled page (a Smart Stack's cards included). Served from memory.
+    /// </summary>
+    public byte[]? Bundle(string? id, string? rev, string? lang, AgentConfig config)
+    {
+        if (!PluginIds.ValidId(id) || rev is null || rev.Length != 16 || !rev.All(char.IsAsciiHexDigitLower)) return null;
+        if (lang is not null && !PluginIds.Languages.Contains(lang)) return null;
+        var e = Find(id!);
+        if (e is null || StatusOf(e, config.Plugins) != PluginStatus.On || e.Plugin!.Rev != rev) return null;
+        var plugin = e.Plugin;
+        var used = config.Widgets(enabledPagesOnly: true).Any(w =>
+            PluginIds.TryParseWidgetType(w.Type, out var p, out var wid) && p == id && plugin.Manifest.Widgets.Any(x => x.Id == wid));
+        if (!used) return null;
+        return _bundles.GetOrAdd((plugin.Hash, lang ?? "en"), key => PluginBundle.Build(plugin, key.Lang));
+    }
+
+    private static void WriteFiles(string root, IReadOnlyDictionary<string, byte[]> files)
+    {
+        if (Directory.Exists(root)) DeleteTree(root);
+        CreatePrivateDirectory(root);
+        var full = Path.GetFullPath(root) + Path.DirectorySeparatorChar;
+        foreach (var (rel, bytes) in files)
+        {
+            var path = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+            // the names were checked already (PluginPackage.ValidPath); this is the last word on staying inside
+            if (!path.StartsWith(full, StringComparison.Ordinal)) throw new PluginException("package.badName", rel);
+            var parent = Path.GetDirectoryName(path)!;
+            if (!Directory.Exists(parent)) CreatePrivateDirectory(parent);
+            using var stream = AppPaths.CreatePrivate(path);
+            stream.Write(bytes);
+        }
+    }
+
+    private static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(path);
+        else Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    /// <summary>Deletes a folder and what is in it without following links: a link (a symlink or a junction) is removed
+    /// itself, and what it points to is left alone.</summary>
+    internal static void DeleteTree(string path)
+    {
+        var info = new DirectoryInfo(path);
+        if (PluginPackage.IsLink(info))
+        {
+            try { Directory.Delete(path); }
+            catch (IOException) { File.Delete(path); }
+            return;
+        }
+        if (!info.Exists) return;
+        foreach (var item in info.EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0 }))
+        {
+            if (item is DirectoryInfo sub) DeleteTree(sub.FullName);
+            else
+            {
+                if (item.Attributes.HasFlag(FileAttributes.ReadOnly)) item.Attributes &= ~FileAttributes.ReadOnly;
+                item.Delete();
+            }
+        }
+        Directory.Delete(path);
+    }
+}

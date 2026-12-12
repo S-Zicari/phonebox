@@ -172,6 +172,11 @@ public sealed class AgentConfig
     public ComputerTimeConfig ComputerTime { get; set; } = new();
     /// <summary>The phone's microphone, played into a virtual audio cable (Windows; off by default).</summary>
     public PhoneMicConfig PhoneMic { get; set; } = new();
+    /// <summary>Installed plugins the user reviewed (#40): on or off, and the hash of the files approved. Written only by
+    /// the plugin store (<see cref="ConfigStore.UpdatePlugins"/>); a settings save keeps the stored value. Never sent to
+    /// the phone.</summary>
+    [JsonConverter(typeof(PluginApprovalsConverter))]
+    public Dictionary<string, PluginApproval> Plugins { get; set; } = new(StringComparer.Ordinal);
 
     private PhoneConfig? PhoneFor(string? deviceId) =>
         string.IsNullOrWhiteSpace(deviceId) ? null : Phones.FirstOrDefault(p => p.Id == deviceId);
@@ -1614,7 +1619,25 @@ public sealed partial class ConfigStore(string path)
     public string? Save(string json, long? expectedVersion = null) => Save(json, expectedVersion, out _);
 
     /// <summary>Same as <see cref="Save(string, long?)"/>, and reports the version it wrote while it still holds the lock.</summary>
-    public string? Save(string json, long? expectedVersion, out long savedVersion)
+    public string? Save(string json, long? expectedVersion, out long savedVersion) => Save(json, expectedVersion, out savedVersion, plugins: null);
+
+    /// <summary>
+    /// Changes the plugin approvals (and nothing else) under the settings lock: <paramref name="change"/> gets a copy of
+    /// the current ones and returns the new ones, or null to write nothing. Returns an error message or null.
+    /// </summary>
+    public string? UpdatePlugins(Func<Dictionary<string, PluginApproval>, Dictionary<string, PluginApproval>?> change)
+    {
+        lock (_lock)
+        {
+            RefreshLocked();
+            var copy = _config.Plugins.ToDictionary(x => x.Key, x => x.Value.Clone(), StringComparer.Ordinal);
+            if (change(copy) is not { } next) return null;
+            var json = JsonSerializer.Serialize(_config, WriteOpts);
+            return Save(json, File.GetLastWriteTimeUtc(path).Ticks, out _, next);
+        }
+    }
+
+    private string? Save(string json, long? expectedVersion, out long savedVersion, Dictionary<string, PluginApproval>? plugins)
     {
         savedVersion = 0;
         AgentConfig cfg;
@@ -1649,6 +1672,10 @@ public sealed partial class ConfigStore(string path)
         {
             var before = File.GetLastWriteTimeUtc(path);
             if (expectedVersion is { } expected && before.Ticks != expected) return Conflict;
+            // the plugin approvals come only from UpdatePlugins: any other save (the settings page, a script's PUT, a
+            // phone-side edit) keeps the stored ones, whatever its body says
+            if (plugins is null) RefreshLocked();
+            cfg.Plugins = plugins ?? _config.Plugins;
             var directory = System.IO.Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             var tmp = path + ".tmp";
@@ -1676,6 +1703,7 @@ public sealed partial class ConfigStore(string path)
         c.Weather.Unit = WeatherUnitJsonConverter.Normalize(c.Weather.Unit);
         c.Weather.Model = WeatherModelJsonConverter.Normalize(c.Weather.Model);
         c.CodexBar ??= new();
+        c.Plugins ??= new(StringComparer.Ordinal);
         // The same ids as the checkboxes in settings.html (cb_claude, cb_codex, cb_antigravity, cb_grok, cb_ollama, cb_vibe,
         // cb_opencode, cb_zai, cb_minimax, cb_commandcode, cb_cline). OpenCode's quota comes from CodexBar (codexbar usage --provider opencode) (#1295).
         c.CodexBar.Providers = (c.CodexBar.Providers ?? []).Where(p => p is "claude" or "codex" or "antigravity" or "grok" or "ollama" or "vibe" or "opencode" or "zai" or "minimax" or "commandcode" or "cline").Distinct().ToArray();
