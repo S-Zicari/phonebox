@@ -47,7 +47,7 @@ A full example is in [section 12](#12-example-manifest). Fields:
 | `minPhoneBox` | Optional SemVer. The agent and the panel each refuse a plugin newer than they are. |
 | `icon` | Path to the icon file. |
 | `reads.push` | Up to 32 pushed-value keys this plugin may read: exact keys (`weather-station.garden`) or one trailing `*` after at least 3 characters (`weather-station.*`). Same character set as `/api/push/{key}`. MQTT subscriptions arrive as pushed values, so they are covered. |
-| `reads.state` | Fields of the live state from a fixed vocabulary (below). Empty by default. |
+| `reads.state` | Fields of the live state from a fixed vocabulary (below). Empty by default, and an empty list grants no state field. |
 | `widgets[]` | 1 to 8 widgets. |
 | `locales` | The locale codes shipped in `locales/`. Each must be one of PhoneBox's 25 language codes. |
 
@@ -70,12 +70,16 @@ stage (D3).
 
 **State vocabulary, API 1** (D1):
 
-| Name | What it is | Default |
+| Name | What it is | Install dialog |
 |---|---|---|
-| `pc` | CPU, GPU, RAM, disks and network readings (`state.pc`) | allowed |
-| `audio` | master volume and mute (`state.audio`) | allowed |
-| `ping` | the ping widget's latency readings (`state.ping`) | allowed |
-| `media` | the playing app, title, artist and position (`state.media`) | readable only when listed; the install dialog marks it as personal data |
+| `pc` | CPU, GPU, RAM, disks and network readings (`state.pc`) | listed |
+| `audio` | master volume and mute (`state.audio`) | listed |
+| `ping` | the ping widget's latency readings (`state.ping`) | listed |
+| `media` | the playing app, title, artist and position (`state.media`) | listed and marked as personal data |
+
+**Declared fields only:** a field is readable only when `reads.state` lists it; nothing is granted by default, and an
+empty or missing list grants no state at all. The install dialog lists exactly the declared fields, and the panel's
+data filter passes exactly those (the same rule for `reads.push`).
 
 Never readable: `host`, `events`, `rules`, `rulesPaused`, `privacy`, `update`, `toggles`, `cycles`, `phoneMic`, `obs`,
 the config, other widgets' data. Every widget also gets its own options, the panel language and the panel theme.
@@ -143,7 +147,8 @@ panel filters the data before it gives it to a frame.
 - **Fetch.** `GET /api/plugin?id=<id>&v=<rev>&lang=<code>` is added to `Lan.AllowedOverLan` as an exact path. It answers
   only an enabled plugin with that `rev` that a widget on an enabled page uses. Every other case is the same bare 404,
   so a phone cannot probe ids, and no error text or path is ever returned. It is `application/json`, `nosniff`, and
-  `private, max-age=31536000, immutable`, like `/api/font?v=`. `strings` holds English and the asked language only.
+  `private, max-age=31536000, immutable`, like `/api/font?v=`. `strings` holds the fallback chain for the asked
+  language, as far as the plugin ships it: the exact code (`pt-BR`), its base (`pt`) and English.
 - **Content-type allow-list** for files in a plugin folder: `.json` (manifest, locales), `.html`, `.css`, `.js`,
   `.png`, `.webp`, `.jpg`, `.svg` (only ever as `data:image/svg+xml`, an image, never a document), `.woff2` (as a
   `data:` font), and `LICENSE*`, `README*` and `*.md`, which are kept but never sent. Anything else refuses the install.
@@ -207,7 +212,8 @@ Messages from the **panel to the frame**, over the port:
 | Message | When | Limits |
 |---|---|---|
 | `init { api, lang, dir, theme, options, strings, assets }` | once, in reply to `hello` | |
-| `data { kind: 'push', value: { <key>: { data, at } } }` | on a change to a matching key | declared keys only; at most one per second (the newest); at most 256 KB, larger items are dropped with `truncated: true` |
+| `data { kind: 'push', value: { <key>: { data, at } } }` | right after `init`, the current snapshot of the matching keys (values pushed before the widget opened included); then on each change to a matching key | declared keys only; at most one per second (the newest); at most 256 KB, larger items are dropped with `truncated: true` |
+| `data { kind: 'state', … }` first | right after `init`, the current declared fields | as below |
 | `data { kind: 'state', value: { pc?, audio?, ping?, media? } }` | each state frame | declared fields only; at most one per second |
 | `options { … }` | the widget's options changed | |
 | `theme`, `lang` | on change | |
@@ -263,21 +269,36 @@ nested frames. That leaves three channels:
 - **WebRTC**, where removing it in the prelude can be got around.
 - **DNS prefetch hints.** The lint and the CSP make these harder; they do not make them impossible.
 
-The residual worst case (WebRTC or DNS hints) is that **a plugin can send the values it declared off the device, and
-nothing else**. That is
+The residual worst case (WebRTC or DNS hints) is that **a plugin can send off the device the values it declared, and
+anything typed into its own frame**, nothing else. This is an accepted, documented risk of stage 1, not one PhoneBox
+closes: the install dialog says so in words ("A plugin you don't trust could send what it shows, and what you type into
+it, to someone else. Install plugins only from people you trust."), and PRIVACY.md says the same. That is
 still narrower than any Custom HTML widget today, which gets all of `state`, `push`, `weather`, `work` and `quotas`
 with no CSP. It is why reads are declared, shown in words before the plugin is switched on, and limited to a small
 vocabulary, with `media` marked as personal (D1).
 
-**Phishing inside the frame.** A plugin can draw a fake "Enter your Wi-Fi key" form. Typed text cannot leave by the
-network, storage or the agent. Plugin cards get a small plugin mark in the layout editor, not on the panel (D5).
+**Phishing inside the frame.** A plugin can draw a fake "Enter your Wi-Fi key" form. Typed text cannot reach the agent,
+storage or `fetch`, but it can leave through the residual channels above, like the declared values: the accepted risk
+and the install-dialog warning cover it. Plugin cards get a small plugin mark in the layout editor, not on the panel
+(D5).
 
 **Resource exhaustion.** On Android a sandboxed frame shares the panel's renderer and main thread, so a busy loop
 freezes the panel and a memory bomb kills the renderer. The renderer case is already recovered by
-`onRenderProcessGone`. Before creating a plugin's frame, the panel writes a "starting <id>@<rev>" marker to its own
-storage. It clears the marker after the frame has answered pings over its port for 10 seconds. A panel that starts
-with a marker still set suspends that plugin on this phone and says why. New in PR 3: the Android app treats a panel
-that does not answer `evaluateJavascript` for 15 seconds as hung and reloads it, which then hits the marker. On the agent side,
+`onRenderProcessGone`. New in PR 3: the Android app treats a panel that does not answer `evaluateJavascript` for 15
+seconds as hung and reloads it. Recovery state lives in the panel's own storage, per plugin and per device:
+
+- When a plugin's frame is created, the panel writes `running <id>@<rev> since <time>`. The marker stays for the
+  frame's whole life, not only its warm-up, and is cleared only on a clean unload (the page or layout is rebuilt, the
+  panel is closed normally).
+- At start, the panel counts each marker still set as one unclean end (a hang reload, a renderer crash, a kill) and
+  keeps a count per plugin. A clean unload resets the count to 0.
+- **Two consecutive reloads with a plugin's marker set suspend that plugin on this device**: its widgets show "Paused
+  after the panel stopped responding", until its `rev` changes or it is switched off and on in Settings.
+- With markers of several plugins set, each gets its count; a third reload in a row with any marker set starts the
+  panel in safe mode (every plugin off, with that reason) until the next clean start, so one bad plugin cannot keep
+  the panel in a reload loop.
+
+On the agent side,
 bundles are built once per `rev` and the bundle route has no work to amplify.
 
 **Update spoofing and tampering.** There is no update channel, so nothing changes without the user installing it. A
@@ -362,8 +383,10 @@ Draft PRIVACY.md entry (under *What stays on your devices*):
 >   and what you approved is recorded in `config.json`. PhoneBox downloads no plugin, checks for no update and sends
 >   nothing about plugins anywhere. An enabled plugin's files are sent only to your own phone over USB or the paired
 >   Wi-Fi link, when a page uses one of its widgets. On the phone a plugin gets only the pushed values and readings it
->   lists, shown to you before you switch it on, plus its own widget options. It cannot reach the computer, other
->   widgets or the network. A plugin that lists the playing media (app, title and artist) is marked as reading personal
+>   lists, shown to you before you switch it on, plus its own widget options. It cannot reach the computer or other
+>   widgets, and it has no ordinary network access. A plugin you don't trust could still send what it lists, and what
+>   you type into it, off your phone through side channels browsers leave open; install plugins only from people you
+>   trust. A plugin that lists the playing media (app, title and artist) is marked as reading personal
 >   data when you install it. On a device where PhoneBox cannot keep a plugin's frame from navigating away, plugins are
 >   off and their widgets say so.
 
