@@ -589,8 +589,13 @@ public class ConfigTests
     public void RingPagesDefaultsOffAndIsPublic()
     {
         Assert.False(Load("{}").Display.RingPages);
-        Assert.False(Load("""{ "display": { "ringPages": null } }""").Display.RingPages);
-        Assert.False(Load("""{ "display": { "ringPages": "yes" } }""").Display.RingPages);
+        // a malformed value reads as off and the rest of the file still loads (a failed load would give the defaults)
+        foreach (var bad in new[] { "null", "\"yes\"" })
+        {
+            var c = Load($$"""{ "display": { "ringPages": {{bad}}, "idleReturnSec": 41 } }""");
+            Assert.False(c.Display.RingPages);
+            Assert.Equal(41, c.Display.IdleReturnSec);
+        }
         var on = Load("""{ "display": { "ringPages": true } }""");
         Assert.True(on.Display.RingPages);
         var display = JsonSerializer.SerializeToElement(on.ToPublic(), ConfigStore.WriteOpts).GetProperty("display");
