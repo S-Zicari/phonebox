@@ -3019,7 +3019,7 @@ function ringCenter(c = curPage) {
   snapTimer = setTimeout(() => (pager.style.scrollSnapType = ''), 120);
 }
 
-// The ring turns only once the pager has settled: no finger on it and no scroll for a moment. Turning it under a finger
+// The ring turns only once the pager has settled: no finger on the screen and no scroll for a moment. Turning it under a finger
 // or during a smooth scroll would move the page being dragged or the target of the scroll.
 let ringTimer = 0, ringFingers = 0;
 export function ringSettle() {
@@ -3743,7 +3743,6 @@ function swipeTurnsPage(el) {
 }
 
 pager.addEventListener('touchstart', (e) => {
-  ringFingers = e.touches.length;
   swipeTracking = false;
   if (e.touches.length !== 1 || pages.length < 2) return;
   // Dragging a slider, the volume bar, a list or the station carousel must never flip (or wrap) the page.
@@ -3803,7 +3802,7 @@ function wrapTo(i, dir) {
     const back = pager.animate([{ transform: at(dir), opacity: 0 }, { transform: 'none', opacity: 1 }],
       { duration: 180, easing: 'ease-out' });
     out.cancel();
-    whenDone(back, () => { wrapping = false; });
+    whenDone(back, () => { wrapping = false; ringSettle(); });
   };
   whenDone(out, swap);
 }
@@ -3820,8 +3819,6 @@ function whenDone(animation, then) {
 }
 
 pager.addEventListener('touchend', (e) => {
-  ringFingers = e.touches?.length || 0;
-  ringSettle();
   if (!swipeTracking || !e.changedTouches || e.changedTouches.length !== 1) { swipeTracking = false; return; }
   finishSwipe(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
 }, { passive: true });
@@ -3830,8 +3827,6 @@ pager.addEventListener('touchend', (e) => {
 // end it with a touchcancel instead of a touchend: the swipe is judged by where the finger was last seen.
 // A touch that began at the screen's very edge is left alone: Android's back gesture ends with a touchcancel too.
 pager.addEventListener('touchcancel', (e) => {
-  ringFingers = e.touches?.length || 0;
-  ringSettle();
   if (!swipeTracking) return;
   if (swipeStartX < 24 || swipeStartX > window.innerWidth - 24) { swipeTracking = false; return; }
   // the cancelled touch's own last position when the event has it, else the last move seen
@@ -3990,6 +3985,7 @@ window.addEventListener('pointerdown', (e) => {
   onTouchBegin(e);
 }, { passive: true, capture: true });
 window.addEventListener('touchstart', (e) => {
+  ringFingers = e.touches?.length || 0; // the ring waits for every finger, on the pager or on the dots
   if (dimmed) wakeFromDim();
   const list = e.changedTouches?.length ? e.changedTouches : e.touches;
   const nav = isNavControl(e);
@@ -4042,6 +4038,8 @@ window.addEventListener('touchmove', (e) => {
   if (!nightOn) recordInteraction();
 }, { passive: true, capture: true }));
 ['touchend', 'touchcancel'].forEach((ev) => window.addEventListener(ev, (e) => {
+  ringFingers = e.touches?.length || 0;
+  ringSettle();
   const ended = e.changedTouches?.length ? e.changedTouches : null;
   let releasedNonNav = false;
   if (ended) {
@@ -4619,6 +4617,7 @@ export function applyDisplay() {
   document.body.classList.toggle('no-shadows', d.noShadows === true);
   if (langChanged) { buildLayout(); renderApproval(); }
   ringSettle(); // the ring switched on or off, or reduced motion changed under it
+  setActive(); // and pages that just became (or stopped being) neighbours catch up
   renderRulesBtn();
   if (PREVIEW || !bridge) return;
   try { bridge.setLanguage?.(I18n?.getPref() || 'auto'); } catch (_) {}

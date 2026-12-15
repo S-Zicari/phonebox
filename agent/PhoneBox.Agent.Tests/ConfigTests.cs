@@ -589,6 +589,8 @@ public class ConfigTests
     public void RingPagesDefaultsOffAndIsPublic()
     {
         Assert.False(Load("{}").Display.RingPages);
+        Assert.False(Load("""{ "display": { "ringPages": null } }""").Display.RingPages);
+        Assert.False(Load("""{ "display": { "ringPages": "yes" } }""").Display.RingPages);
         var on = Load("""{ "display": { "ringPages": true } }""");
         Assert.True(on.Display.RingPages);
         var display = JsonSerializer.SerializeToElement(on.ToPublic(), ConfigStore.WriteOpts).GetProperty("display");

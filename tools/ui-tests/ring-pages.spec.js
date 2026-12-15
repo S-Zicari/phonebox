@@ -61,14 +61,15 @@ async function landed(page, id) {
   })).toBe(true);
 }
 
-/** A real touch swipe across the middle of the screen (dx < 0: towards the next page), as Chromium's input pipeline
- *  delivers it: touch events, a native scroll and the snap. */
-async function swipe(page, dx) {
+/** A real touch swipe (dir -1: towards the next page, 1: towards the previous one), as Chromium's input pipeline
+ *  delivers it: touch events, a native scroll and the snap. The finger travels 60% of the screen, so the page turns
+ *  with or without the fling at the end (headless Chromium on Linux gives none, on macOS it does). */
+async function swipe(page, dir) {
   const cdp = await page.context().newCDPSession(page);
   const vp = page.viewportSize();
-  // the finger moves by dx: xDistance > 0 scrolls towards the left, to the previous page
-  await cdp.send('Input.synthesizeScrollGesture', { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2), xDistance: dx, yDistance: 0,
-    gestureSourceType: 'touch', speed: 1500, preventFling: false }); // the fling at the end is what a real swipe has
+  // xDistance > 0 scrolls towards the left, to the previous page; the swipe starts away from the edges (the back gesture)
+  await cdp.send('Input.synthesizeScrollGesture', { x: Math.round(vp.width * (dir < 0 ? 0.85 : 0.15)), y: Math.round(vp.height / 2),
+    xDistance: Math.round(dir * vp.width * 0.6), yDistance: 0, gestureSourceType: 'touch', speed: 1500, preventFling: false });
   await cdp.detach();
 }
 
@@ -79,9 +80,9 @@ test('the swipe past the last page brings in the first as an ordinary page turn,
   await landed(page, 'four');
   const before = await page.evaluate(() => window.__slides);
 
-  await swipe(page, -300);
+  await swipe(page, -1);
   await landed(page, 'one');
-  await swipe(page, 300);
+  await swipe(page, 1);
   await landed(page, 'four');
   expect(await page.evaluate(() => window.__slides)).toBe(before); // no fade-and-slide wrap: the pager scrolled
 });
@@ -89,8 +90,8 @@ test('the swipe past the last page brings in the first as an ordinary page turn,
 test('all the way round, both ways, every page lands where its dot says', async ({ page }) => {
   await open(page);
   await landed(page, 'one');
-  for (const id of ['two', 'three', 'four', 'one', 'two']) { await swipe(page, -300); await landed(page, id); }
-  for (const id of ['one', 'four', 'three', 'two', 'one', 'four']) { await swipe(page, 300); await landed(page, id); }
+  for (const id of ['two', 'three', 'four', 'one', 'two']) { await swipe(page, -1); await landed(page, id); }
+  for (const id of ['one', 'four', 'three', 'two', 'one', 'four']) { await swipe(page, 1); await landed(page, id); }
   expect(await page.evaluate(() => window.__slides)).toBe(0);
 });
 
@@ -105,7 +106,7 @@ test('the pages exist once, in their own DOM order, and a Custom HTML frame is n
     window.__loads = 0;
     f.addEventListener('load', () => window.__loads++);
   });
-  for (const id of ['four', 'three', 'two', 'one', 'four']) { await swipe(page, 300); await landed(page, id); }
+  for (const id of ['four', 'three', 'two', 'one', 'four']) { await swipe(page, 1); await landed(page, id); }
   // the ring has turned at least once by now: the pages carry an order of their own
   expect(await page.locator('#pager > .page').evaluateAll((ps) => ps.some((p) => p.style.order !== ''))).toBe(true);
   expect(await page.locator('#pager > .page').evaluateAll((ps) => ps.map((p) => p.dataset.id))).toEqual(IDS);
@@ -116,7 +117,7 @@ test('the dots, /api/goto, a rule and its way back use the pages\' own indexes a
   // no grace after a touch and no countdown: the automatic switches happen at once
   await open(page, { display: { minDwellSec: 0, touchGraceSec: 0, switchCountdownSec: 0 } });
   await landed(page, 'one');
-  await swipe(page, 300); // One → Four over the ring: Four is now in the middle of the row, not at its end
+  await swipe(page, 1); // One → Four over the ring: Four is now in the middle of the row, not at its end
   await landed(page, 'four');
   expect(await panel(page, (m) => m.slotOf(3))).not.toBe(3);
 
@@ -141,7 +142,7 @@ test('the dots, /api/goto, a rule and its way back use the pages\' own indexes a
 test('the idle return goes to the home page, wherever the ring has put it', async ({ page }) => {
   await open(page, { display: { idleReturnSec: 2, minDwellSec: 0, touchGraceSec: 0, switchCountdownSec: 0 } });
   await landed(page, 'one');
-  await swipe(page, 300);
+  await swipe(page, 1);
   await landed(page, 'four');
   await expect.poll(() => shown(page), { timeout: 15_000 }).toBe('one');
   await landed(page, 'one');
@@ -160,7 +161,7 @@ test('off by default: the ends keep the wrap jump and the pages keep their place
   await open(page, { display: { ringPages: false } });
   await page.evaluate(() => window.onAndroidKey('prev'));
   await expect.poll(() => activeDot(page)).toBe(3);
-  await swipe(page, -300);
+  await swipe(page, -1);
   await expect.poll(() => activeDot(page)).toBe(0);
   await expect.poll(() => shown(page)).toBe('one');
   expect(await page.evaluate(() => window.__slides)).toBe(2); // the fade-and-slide wrap (#956), out and in
@@ -173,7 +174,7 @@ test('with reduced motion, or fewer than three pages, the ring stays off', async
   await page.evaluate(() => window.onAndroidKey('prev'));
   await expect.poll(() => activeDot(page)).toBe(3);
   expect(await panel(page, (m) => m.ringOn())).toBe(false);
-  await swipe(page, -300);
+  await swipe(page, -1);
   await expect.poll(() => activeDot(page)).toBe(0);
   expect(await page.locator('#pager > .page').evaluateAll((ps) => ps.every((p) => p.style.order === ''))).toBe(true);
 
