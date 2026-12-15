@@ -29,11 +29,6 @@ async function open(page, { pages = PAGES, display = {} } = {}) {
   await page.goto('/panel/');
   await expect(page.locator('#dots i')).toHaveCount(pages.length);
   await expect(page.locator('body')).not.toHaveClass(/night/);
-  // Chromium hands the first synthesized gesture of a page to the scroller without touch events: a short upright one
-  // first, which moves nothing, so the swipes the tests make are delivered as a finger's would be
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send('Input.synthesizeScrollGesture', { x: 20, y: 120, xDistance: 0, yDistance: -10, gestureSourceType: 'touch' });
-  await cdp.detach();
 }
 
 const activeDot = (page) => page.locator('#dots i').evaluateAll((d) => d.findIndex((x) => x.classList.contains('on')));
@@ -61,15 +56,20 @@ async function landed(page, id) {
   })).toBe(true);
 }
 
-/** A real touch swipe (dir -1: towards the next page, 1: towards the previous one), as Chromium's input pipeline
- *  delivers it: touch events, a native scroll and the snap. The finger travels 60% of the screen, so the page turns
- *  with or without the fling at the end (headless Chromium on Linux gives none, on macOS it does). */
+/** A touch swipe (dir -1: towards the next page, 1: towards the previous one) across 60% of the screen, sent as touch
+ *  points the way media-swipe-hold.spec.js does: Chromium turns them into touch events and a native scroll with its
+ *  snap, as for a finger. Past half a page the snap turns the page with or without a fling. */
 async function swipe(page, dir) {
   const cdp = await page.context().newCDPSession(page);
   const vp = page.viewportSize();
-  // xDistance > 0 scrolls towards the left, to the previous page; the swipe starts away from the edges (the back gesture)
-  await cdp.send('Input.synthesizeScrollGesture', { x: Math.round(vp.width * (dir < 0 ? 0.85 : 0.15)), y: Math.round(vp.height / 2),
-    xDistance: Math.round(dir * vp.width * 0.6), yDistance: 0, gestureSourceType: 'touch', speed: 1500, preventFling: false });
+  const y = Math.round(vp.height / 2), from = vp.width * (dir < 0 ? 0.8 : 0.2), to = from + dir * vp.width * 0.6;
+  const at = (x) => [{ x: Math.round(x), y, id: 1 }];
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: at(from) });
+  for (let i = 1; i <= 8; i++) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: at(from + (to - from) * i / 8) });
+    await page.waitForTimeout(16);
+  }
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   await cdp.detach();
 }
 
