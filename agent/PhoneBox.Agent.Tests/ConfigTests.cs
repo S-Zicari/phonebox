@@ -584,6 +584,17 @@ public class ConfigTests
         Assert.True(display.GetProperty("confirmHighRiskSecondTap").GetBoolean());
     }
 
+    // #1666: pages in a ring stay off by default and reach the phone through ToPublic
+    [Fact]
+    public void RingPagesDefaultsOffAndIsPublic()
+    {
+        Assert.False(Load("{}").Display.RingPages);
+        var on = Load("""{ "display": { "ringPages": true } }""");
+        Assert.True(on.Display.RingPages);
+        var display = JsonSerializer.SerializeToElement(on.ToPublic(), ConfigStore.WriteOpts).GetProperty("display");
+        Assert.True(display.GetProperty("ringPages").GetBoolean());
+    }
+
     [Fact]
     public void TemplatesExpandIntoWidgets()
     {
